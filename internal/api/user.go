@@ -41,6 +41,7 @@ func (u *UserApi) GetUsersPublicInfo(c *gin.Context) {
 }
 
 func (u *UserApi) UpdateUserPassword(c *gin.Context) {
+	a2r.Call(user.UserClient.UpdateUserPassword, u.Client, c)
 }
 
 func (u *UserApi) UserLogout(c *gin.Context) {

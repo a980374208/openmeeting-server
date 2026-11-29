@@ -2,12 +2,48 @@ package meeting
 
 import (
 	"context"
+	"strings"
+
+	"github.com/openimsdk/openmeeting-server/pkg/common"
+	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
+	sysConstant "github.com/openimsdk/protocol/constant"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	"github.com/openimsdk/tools/errs"
 )
 
+func getAuthenticatedOpUserID(ctx context.Context) (string, bool) {
+	opVal, err := common.GetKeyFromContext(ctx, sysConstant.OpUserID)
+	if err != nil {
+		return "", false
+	}
+	opUserID, ok := opVal.(string)
+	if !ok {
+		return "", false
+	}
+	opUserID = strings.TrimSpace(opUserID)
+	if opUserID == "" {
+		return "", false
+	}
+	return opUserID, true
+}
+
+func resolveAuthenticatedUserID(ctx context.Context, requested string) (string, error) {
+	reqID := strings.TrimSpace(requested)
+	if opUserID, ok := getAuthenticatedOpUserID(ctx); ok {
+		if reqID != "" && reqID != opUserID {
+			return "", servererrs.ErrMeetingAuthCheck.WrapMsg("userID does not match authenticated token user")
+		}
+		return opUserID, nil
+	}
+	return reqID, nil
+}
+
 func (s *meetingServer) checkAuthPermission(creatorUserID, hostUserID, requestUserID string) bool {
 	return hostUserID == requestUserID || creatorUserID == requestUserID
+}
+
+func (s *meetingServer) checkHostOrCoHostPermission(metaData *pbmeeting.MeetingMetadata, dbCreatorUserID, requestUserID string) bool {
+	return s.isMeetingHostOrCoHost(metaData, dbCreatorUserID, requestUserID)
 }
 
 func (s *meetingServer) checkUserEnableCamera(setting *pbmeeting.MeetingSetting, personalData *pbmeeting.PersonalData) bool {

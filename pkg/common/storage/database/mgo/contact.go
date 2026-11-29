@@ -30,12 +30,14 @@ type ContactMgo struct {
 }
 
 type orgMetaDoc struct {
-	ID               string `bson:"_id"`
-	Version          int64  `bson:"version"`
-	Seq              int64  `bson:"seq,omitempty"`
-	Code             string `bson:"code,omitempty"`
-	MemberVisibility string `bson:"member_visibility,omitempty"`
-	UpdatedAt        int64  `bson:"updated_at"`
+	OrgTreeMemberCounts           bool   `bson:"org_tree_member_counts,omitempty"`
+	ID                            string `bson:"_id"`
+	Version                       int64  `bson:"version"`
+	Seq                           int64  `bson:"seq,omitempty"`
+	Code                          string `bson:"code,omitempty"`
+	CrossDepartmentProfileDetails *bool  `bson:"cross_department_profile_details,omitempty"`
+	MemberVisibility              string `bson:"member_visibility,omitempty"`
+	UpdatedAt                     int64  `bson:"updated_at"`
 }
 
 const (
@@ -324,14 +326,13 @@ func (c *ContactMgo) ListAllDepartmentMembers(ctx context.Context) ([]*model.Use
 }
 
 func (c *ContactMgo) ReplaceOrgSnapshot(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, minVersion int64) (int64, error) {
-	now := time.Now().UnixMilli()
-	prev := c.getMetaVersion(ctx)
-	version := now
-	if minVersion > version {
-		version = minVersion
-	}
-	if prev >= version {
-		version = prev + 1
+	// This version is reserved in the journal. The meta document is written last.
+	version := minVersion
+	if prev := c.getMetaVersion(ctx); prev >= version {
+		if prev == version {
+			return version, nil
+		}
+		return 0, fmt.Errorf("replace org snapshot: %w", database.ErrOrgWriteSuperseded)
 	}
 
 	keepDeptIDs := make([]string, 0, len(depts))
@@ -382,6 +383,41 @@ func (c *ContactMgo) ReplaceOrgSnapshot(ctx context.Context, depts []*model.OrgD
 		}
 	}
 	return version, nil
+}
+
+func (c *ContactMgo) GetOrgTreeMemberCounts(ctx context.Context) (bool, error) {
+	var doc orgMetaDoc
+	err := c.metaColl.FindOne(ctx, bson.M{"_id": orgSettingsMetaDocID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	return doc.OrgTreeMemberCounts, errs.Wrap(err)
+}
+
+func (c *ContactMgo) SetOrgTreeMemberCounts(ctx context.Context, show bool) error {
+	_, err := c.metaColl.UpdateOne(ctx, bson.M{"_id": orgSettingsMetaDocID}, bson.M{
+		"$set": bson.M{"org_tree_member_counts": show, "updated_at": time.Now().UnixMilli()},
+	}, options.Update().SetUpsert(true))
+	return errs.Wrap(err)
+}
+
+func (c *ContactMgo) GetCrossDepartmentProfileDetails(ctx context.Context) (bool, error) {
+	var doc orgMetaDoc
+	err := c.metaColl.FindOne(ctx, bson.M{"_id": orgSettingsMetaDocID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return true, nil
+	}
+	if err != nil {
+		return false, errs.Wrap(err)
+	}
+	return doc.CrossDepartmentProfileDetails == nil || *doc.CrossDepartmentProfileDetails, nil
+}
+
+func (c *ContactMgo) SetCrossDepartmentProfileDetails(ctx context.Context, show bool) error {
+	_, err := c.metaColl.UpdateOne(ctx, bson.M{"_id": orgSettingsMetaDocID}, bson.M{
+		"$set": bson.M{"cross_department_profile_details": show, "updated_at": time.Now().UnixMilli()},
+	}, options.Update().SetUpsert(true))
+	return errs.Wrap(err)
 }
 
 func (c *ContactMgo) GetOrgMemberVisibility(ctx context.Context) (string, error) {
@@ -517,7 +553,8 @@ func (c *ContactMgo) CreateEmployeeRecord(ctx context.Context, rec *model.OrgEmp
 		return nil
 	}
 	now := time.Now().UnixMilli()
-	if strings.TrimSpace(rec.RecordID) == "" {
+	suppliedID := strings.TrimSpace(rec.RecordID) != ""
+	if !suppliedID {
 		rec.RecordID = "emprec_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	}
 	if rec.Status == 0 {
@@ -527,6 +564,11 @@ func (c *ContactMgo) CreateEmployeeRecord(ctx context.Context, rec *model.OrgEmp
 		rec.JoinedAt = now
 	}
 	rec.UpdatedAt = now
+	if suppliedID {
+		_, err := c.empRecordColl.UpdateOne(ctx, bson.M{"record_id": rec.RecordID, "user_id": rec.UserID, "employee_no": rec.EmployeeNo},
+			bson.M{"$setOnInsert": rec}, options.Update().SetUpsert(true))
+		return errs.Wrap(err)
+	}
 	_, err := c.empRecordColl.InsertOne(ctx, rec)
 	return errs.Wrap(err)
 }
@@ -688,6 +730,24 @@ func (c *ContactMgo) UpsertRelation(ctx context.Context, rel *model.ContactRelat
 	return errs.Wrap(err)
 }
 
+// EnsurePersonalContact upgrades a legacy relation while preserving the owner's settings.
+func (c *ContactMgo) EnsurePersonalContact(ctx context.Context, ownerUserID, targetUserID string) (*model.ContactRelation, error) {
+	now := time.Now().UnixMilli()
+	var rel model.ContactRelation
+	err := c.relColl.FindOneAndUpdate(ctx,
+		bson.M{"owner_user_id": ownerUserID, "target_user_id": targetUserID},
+		bson.M{
+			"$set":         bson.M{"source_type": model.ContactSourcePersonalAdd, "updated_at": now},
+			"$setOnInsert": bson.M{"created_at": now, "group_ids": []string{}},
+		},
+		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After),
+	).Decode(&rel)
+	if err != nil {
+		return nil, errs.Wrap(err)
+	}
+	return &rel, nil
+}
+
 func (c *ContactMgo) RemoveRelation(ctx context.Context, ownerUserID, targetUserID string) error {
 	_, err := c.relColl.DeleteOne(ctx, bson.M{"owner_user_id": ownerUserID, "target_user_id": targetUserID})
 	return errs.Wrap(err)
@@ -759,7 +819,7 @@ func (c *ContactMgo) FindPendingRequest(ctx context.Context, fromUserID, toUserI
 	req, err := mongoutil.FindOne[*model.ContactRequest](ctx, c.requestColl, bson.M{
 		"from_user_id": fromUserID,
 		"to_user_id":   toUserID,
-		"status":       model.ContactRequestPending,
+		"status":       bson.M{"$in": []int32{model.ContactRequestPending, model.ContactRequestAccepting}},
 	})
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {

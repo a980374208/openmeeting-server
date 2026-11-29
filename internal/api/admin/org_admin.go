@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -70,11 +73,14 @@ type adminUserUpdateInput struct {
 }
 
 type applyOrgSnapshotReq struct {
-	Departments      []orgDeptPayload       `json:"departments"`
-	Members          []orgMemberPayload     `json:"members"`
-	UserUpdates      []adminUserUpdateInput `json:"userUpdates,omitempty"`
-	RemovalReasons   map[string]string      `json:"removalReasons,omitempty"`
-	MemberVisibility *string                `json:"memberVisibility,omitempty"`
+	ExpectedVersion               *int64                 `json:"expectedVersion,omitempty"`
+	OrgTreeMemberCounts           *bool                  `json:"orgTreeMemberCounts,omitempty"`
+	CrossDepartmentProfileDetails *bool                  `json:"crossDepartmentProfileDetails,omitempty"`
+	Departments                   []orgDeptPayload       `json:"departments"`
+	Members                       []orgMemberPayload     `json:"members"`
+	UserUpdates                   []adminUserUpdateInput `json:"userUpdates,omitempty"`
+	RemovalReasons                map[string]string      `json:"removalReasons,omitempty"`
+	MemberVisibility              *string                `json:"memberVisibility,omitempty"`
 }
 
 func truncateRunes(s string, maxLen int) string {
@@ -98,7 +104,7 @@ func (a *ApiAdmin) currentFounder(c *gin.Context) (string, string) {
 // before auto-numbering have immutable orgCode (O00001+), deptCode (D00001+),
 // employeeNo (E00001+), and active OrgEmployeeRecord entries.
 func (a *ApiAdmin) ensureExistingOrgBackfill(
-	c *gin.Context,
+	c context.Context,
 	depts []*model.OrgDepartment,
 	members []*model.UserDepartmentMember,
 	users []*model.User,
@@ -151,6 +157,9 @@ func (a *ApiAdmin) ensureExistingOrgBackfill(
 
 	now := time.Now().UnixMilli()
 	for _, u := range users {
+		if u.Status == model.UserStatusDisabled {
+			continue
+		}
 		dNames := userDeptNames[u.UserID]
 		if len(dNames) == 0 {
 			continue
@@ -188,6 +197,36 @@ func (a *ApiAdmin) ensureExistingOrgBackfill(
 	return orgCode, nil
 }
 
+func (a *ApiAdmin) listOrgUsers(ctx context.Context) ([]*model.User, error) {
+	const pageSize int64 = 1000
+	var users []*model.User
+	var expectedTotal int64
+	seen := make(map[string]struct{})
+	for {
+		offset := int64(len(users))
+		page, total, err := a.userStorageHandler.ListAll(ctx, "", offset, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		if offset == 0 {
+			expectedTotal = total
+		}
+		if total != expectedTotal || offset+int64(len(page)) > total || (len(page) == 0 && offset < total) {
+			return nil, errs.ErrInternalServer.WrapMsg("user list changed while reading organization")
+		}
+		for _, user := range page {
+			if _, duplicate := seen[user.UserID]; duplicate {
+				return nil, errs.ErrInternalServer.WrapMsg("user list changed while reading organization")
+			}
+			seen[user.UserID] = struct{}{}
+		}
+		users = append(users, page...)
+		if int64(len(users)) == total {
+			return users, nil
+		}
+	}
+}
+
 func (a *ApiAdmin) buildOrgSnapshotData(c *gin.Context) (gin.H, error) {
 	if a.contactDB == nil {
 		return nil, errs.ErrInternalServer.WrapMsg("contact storage unavailable")
@@ -200,7 +239,7 @@ func (a *ApiAdmin) buildOrgSnapshotData(c *gin.Context) (gin.H, error) {
 	if err != nil {
 		return nil, err
 	}
-	users, _, err := a.userStorageHandler.ListAll(c, "", 0, 1000)
+	users, err := a.listOrgUsers(c)
 	if err != nil {
 		return nil, err
 	}
@@ -285,6 +324,14 @@ func (a *ApiAdmin) buildOrgSnapshotData(c *gin.Context) (gin.H, error) {
 		})
 	}
 
+	orgTreeMemberCounts, err := a.contactDB.GetOrgTreeMemberCounts(c)
+	if err != nil {
+		return nil, err
+	}
+	crossDepartmentProfileDetails, err := a.contactDB.GetCrossDepartmentProfileDetails(c)
+	if err != nil {
+		return nil, err
+	}
 	memberVisibility, err := a.contactDB.GetOrgMemberVisibility(c)
 	if err != nil {
 		memberVisibility = model.OrgMemberVisibilityAll
@@ -292,17 +339,25 @@ func (a *ApiAdmin) buildOrgSnapshotData(c *gin.Context) (gin.H, error) {
 	memberVisibility = model.NormalizeOrgMemberVisibility(memberVisibility)
 
 	return gin.H{
-		"orgCode":          orgCode,
-		"treeVersion":      version,
-		"memberVisibility": memberVisibility,
-		"departments":      deptList,
-		"members":          memberList,
-		"users":            userList,
-		"employeeRecords":  recordList,
+		"orgCode":                       orgCode,
+		"treeVersion":                   version,
+		"memberVisibility":              memberVisibility,
+		"crossDepartmentProfileDetails": crossDepartmentProfileDetails,
+		"orgTreeMemberCounts":           orgTreeMemberCounts,
+		"departments":                   deptList,
+		"members":                       memberList,
+		"users":                         userList,
+		"employeeRecords":               recordList,
 	}, nil
 }
 
 func (a *ApiAdmin) GetOrgSnapshot(c *gin.Context) {
+	a.orgMu.Lock()
+	defer a.orgMu.Unlock()
+	if err := a.finishPendingOrgWrite(c); err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
 	data, err := a.buildOrgSnapshotData(c)
 	if err != nil {
 		apiresp.GinError(c, err)
@@ -450,18 +505,84 @@ func stringSlicesEqual(a, b []string) bool {
 }
 
 func (a *ApiAdmin) ApplyOrgSnapshot(c *gin.Context) {
+	a.applyOrgChanges(c, false)
+}
+
+func (a *ApiAdmin) CommitOrgChanges(c *gin.Context) {
+	a.applyOrgChanges(c, true)
+}
+
+func (a *ApiAdmin) applyOrgChanges(c *gin.Context, compact bool) {
 	if a.contactDB == nil {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("contact storage unavailable"))
 		return
 	}
 	var req applyOrgSnapshotReq
+	if compact {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid org snapshot payload: "+err.Error()))
 		return
 	}
+	a.orgMu.Lock()
+	defer a.orgMu.Unlock()
+	requestKey, err := orgRequestKey(req, compact)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	recovered, version, err := a.resumeOrgWrite(c)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	if recovered != nil && recovered.RequestKey == requestKey {
+		a.finishOrgApply(c, version, recovered.updatedUsers(), compact, recovered.Remap)
+		return
+	}
+	if recovered != nil && a.eventHub != nil {
+		_ = a.eventHub.PublishOrgTreeUpdated(c, version)
+	}
+	prevDepts, prevVersion, err := a.contactDB.ListDepartments(c)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	if compact {
+		if req.ExpectedVersion == nil {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("expectedVersion is required"))
+			return
+		}
+		if *req.ExpectedVersion != prevVersion {
+			c.JSON(http.StatusConflict, gin.H{"errCode": http.StatusConflict, "errMsg": "组织架构已被其他操作更新，请刷新后重试。"})
+			return
+		}
+	}
 
-	newVersion := time.Now().UnixMilli()
-	depts, members, _, err := normalizeOrgSnapshotInput(req.Departments, req.Members, newVersion)
+	newVersion := max(prevVersion+1, time.Now().UnixMilli())
+	plan := &orgWritePlan{RequestKey: requestKey, Version: newVersion,
+		Visibility: req.MemberVisibility, WorkDetails: req.CrossDepartmentProfileDetails, TreeCounts: req.OrgTreeMemberCounts}
+	if plan.Visibility != nil {
+		visibility := strings.TrimSpace(*plan.Visibility)
+		if visibility != model.OrgMemberVisibilityAll && visibility != model.OrgMemberVisibilityOwnDept {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("memberVisibility must be 'all' or 'own_dept'"))
+			return
+		}
+	}
+	if compact && req.Departments == nil && req.Members == nil && len(req.UserUpdates) == 0 {
+		if req.MemberVisibility == nil && req.CrossDepartmentProfileDetails == nil && req.OrgTreeMemberCounts == nil {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("an organization change is required"))
+			return
+		}
+		a.commitOrgWrite(c, plan, compact)
+		return
+	}
+	if compact && (req.Departments == nil || req.Members == nil) {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("departments and members are both required for tree changes"))
+		return
+	}
+	depts, members, remap, err := normalizeOrgSnapshotInput(req.Departments, req.Members, newVersion)
 	if err != nil {
 		apiresp.GinError(c, err)
 		return
@@ -469,11 +590,6 @@ func (a *ApiAdmin) ApplyOrgSnapshot(c *gin.Context) {
 
 	// Load previous departments & members BEFORE replacement to accurately detect org join/leave transitions
 	// and preserve immutable department codes.
-	prevDepts, _, err := a.contactDB.ListDepartments(c)
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
 	prevMembers, err := a.contactDB.ListAllDepartmentMembers(c)
 	if err != nil {
 		apiresp.GinError(c, err)
@@ -515,31 +631,41 @@ func (a *ApiAdmin) ApplyOrgSnapshot(c *gin.Context) {
 		}
 	}
 
-	// Verify all referenced users exist and load current users to compute org/jobTitle transitions.
-	allUsers, _, err := a.userStorageHandler.ListAll(c, "", 0, 1000)
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	userByID := make(map[string]*model.User, len(allUsers))
-	for _, u := range allUsers {
-		userByID[u.UserID] = u
-	}
-
 	deptNameByID := make(map[string]string, len(depts))
 	for _, d := range depts {
 		deptNameByID[d.DeptID] = d.Name
 	}
 	newDeptsByUser := make(map[string][]string)
 	for _, m := range members {
-		if _, ok := userByID[m.UserID]; !ok {
-			apiresp.GinError(c, errs.ErrArgs.WrapMsg(fmt.Sprintf("user %q does not exist", m.UserID)))
-			return
-		}
 		newDeptsByUser[m.UserID] = append(newDeptsByUser[m.UserID], m.DeptID)
 	}
 	for uid := range newDeptsByUser {
 		sort.Strings(newDeptsByUser[uid])
+	}
+	var users []*model.User
+	var requiredUsers map[string]bool
+	if compact {
+		users, requiredUsers, err = a.loadChangedOrgUsers(c, prevDeptsByUser, newDeptsByUser, prevDeptNameByID, deptNameByID, req.UserUpdates)
+	} else {
+		users, err = a.listOrgUsers(c)
+		requiredUsers = make(map[string]bool, len(newDeptsByUser))
+		for uid := range newDeptsByUser {
+			requiredUsers[uid] = true
+		}
+	}
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	userByID := make(map[string]*model.User, len(users))
+	for _, u := range users {
+		userByID[u.UserID] = u
+	}
+	for uid := range requiredUsers {
+		if u := userByID[uid]; u == nil || u.Status == model.UserStatusDisabled {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg(fmt.Sprintf("user %q does not exist or is disabled", uid)))
+			return
+		}
 	}
 
 	// Map explicit founder jobTitle updates (employeeNo and personal fields are NOT writable here).
@@ -553,31 +679,18 @@ func (a *ApiAdmin) ApplyOrgSnapshot(c *gin.Context) {
 		}
 	}
 
-	// Persist optional org-wide default member visibility policy.
-	if req.MemberVisibility != nil {
-		rawVis := strings.TrimSpace(*req.MemberVisibility)
-		if rawVis != model.OrgMemberVisibilityAll && rawVis != model.OrgMemberVisibilityOwnDept {
-			apiresp.GinError(c, errs.ErrArgs.WrapMsg("memberVisibility must be 'all' or 'own_dept'"))
-			return
-		}
-		if err := a.contactDB.SetOrgMemberVisibility(c, rawVis); err != nil {
-			apiresp.GinError(c, err)
-			return
-		}
+	plan.Replace = !compact || orgStructureChanged(prevDepts, depts, prevMembers, members)
+	if plan.Replace {
+		plan.Departments, plan.Members = depts, members
 	}
-
-	// Persist org snapshot and bump monotonic tree version exactly once.
-	appliedVersion, err := a.contactDB.ReplaceOrgSnapshot(c, depts, members, newVersion)
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
+	plan.Remap = remap
 
 	founderUserID, founderAccount := a.currentFounder(c)
 	now := time.Now().UnixMilli()
-	updatedUsersCount := 0
-
-	for _, u := range allUsers {
+	for _, original := range users {
+		value := *original
+		u := &value
+		write := orgUserWrite{UserID: u.UserID, Account: u.Account, Nickname: u.Nickname}
 		oldSorted := append([]string(nil), u.PrimaryDeptIDs...)
 		sort.Strings(oldSorted)
 		nextDepts := newDeptsByUser[u.UserID]
@@ -589,17 +702,17 @@ func (a *ApiAdmin) ApplyOrgSnapshot(c *gin.Context) {
 		deptsChanged := !stringSlicesEqual(oldSorted, nextDepts)
 
 		updInput, hasJobUpd := userUpdateByID[u.UserID]
-		updateFields := make(map[string]any)
+
 		if deptsChanged {
 			u.PrimaryDeptIDs = nextDepts
-			updateFields["primary_dept_ids"] = nextDepts
+			write.Departments = &nextDepts
 		}
 		jobTitleChanged := false
 		if hasJobUpd && updInput.JobTitle != nil {
 			jt := truncateRunes(*updInput.JobTitle, 64)
 			if jt != u.JobTitle {
 				u.JobTitle = jt
-				updateFields["job_title"] = jt
+				write.Title = &jt
 				jobTitleChanged = true
 			}
 		}
@@ -615,121 +728,200 @@ func (a *ApiAdmin) ApplyOrgSnapshot(c *gin.Context) {
 		// 1. Entering or re-entering org (!wasInOrg && nowInOrg): always allocate a BRAND NEW employeeNo.
 		// 2. Staying in org (wasInOrg && nowInOrg): keep existing employeeNo (or backfill if empty).
 		// 3. Leaving org (wasInOrg && !nowInOrg): preserve employeeNo & profile on user, archive record + optional reason.
-		if !wasInOrg && nowInOrg {
+		if nowInOrg && (!wasInOrg || strings.TrimSpace(u.EmployeeNo) == "") {
 			empNo, err := a.contactDB.AllocateEmployeeNo(c)
 			if err != nil {
-				apiresp.GinError(c, errs.WrapMsg(err, "allocate employee number failed"))
+				apiresp.GinError(c, err)
 				return
 			}
-			u.EmployeeNo = empNo
-			updateFields["employee_no"] = empNo
-			if err := a.contactDB.CreateEmployeeRecord(c, &model.OrgEmployeeRecord{
-				OrgCode:    orgCode,
-				EmployeeNo: empNo,
-				UserID:     u.UserID,
-				Account:    u.Account,
-				Nickname:   u.Nickname,
-				JobTitle:   u.JobTitle,
-				DeptNames:  deptNames,
-				Status:     model.OrgEmployeeStatusActive,
-				JoinedAt:   now,
-			}); err != nil {
-				apiresp.GinError(c, errs.WrapMsg(err, "create employee archive record failed"))
-				return
-			}
-		} else if wasInOrg && nowInOrg {
-			if strings.TrimSpace(u.EmployeeNo) == "" {
-				empNo, err := a.contactDB.AllocateEmployeeNo(c)
-				if err != nil {
-					apiresp.GinError(c, errs.WrapMsg(err, "backfill employee number failed"))
-					return
-				}
-				u.EmployeeNo = empNo
-				updateFields["employee_no"] = empNo
-				if err := a.contactDB.CreateEmployeeRecord(c, &model.OrgEmployeeRecord{
-					OrgCode:    orgCode,
-					EmployeeNo: empNo,
-					UserID:     u.UserID,
-					Account:    u.Account,
-					Nickname:   u.Nickname,
-					JobTitle:   u.JobTitle,
-					DeptNames:  deptNames,
-					Status:     model.OrgEmployeeStatusActive,
-					JoinedAt:   now,
-				}); err != nil {
-					apiresp.GinError(c, errs.WrapMsg(err, "create backfilled employee archive record failed"))
-					return
-				}
-			} else if deptsChanged || jobTitleChanged {
-				_ = a.contactDB.UpdateActiveEmployeeRecord(c, u.UserID, u.Nickname, u.JobTitle, deptNames)
-			}
+			u.EmployeeNo, write.EmployeeNo = empNo, empNo
+			write.Create = &model.OrgEmployeeRecord{RecordID: uuid.NewString(), OrgCode: orgCode, EmployeeNo: empNo,
+				UserID: u.UserID, Account: u.Account, Nickname: u.Nickname, JobTitle: u.JobTitle, DeptNames: deptNames,
+				Status: model.OrgEmployeeStatusActive, JoinedAt: now}
+		} else if wasInOrg && nowInOrg && (deptsChanged || jobTitleChanged || orgDepartmentRenamed(nextDepts, prevDeptNameByID, deptNameByID)) {
+			write.Refresh = &orgEmployeeUpdate{u.JobTitle, deptNames}
 		} else if wasInOrg && !nowInOrg {
-			prevDeptNames := make([]string, 0, len(prevDeptsByUser[u.UserID]))
-			for _, pid := range prevDeptsByUser[u.UserID] {
-				if nm := prevDeptNameByID[pid]; nm != "" {
-					prevDeptNames = append(prevDeptNames, nm)
+			prevNames := []string{}
+			for _, id := range prevDeptsByUser[u.UserID] {
+				if name := prevDeptNameByID[id]; name != "" {
+					prevNames = append(prevNames, name)
 				}
 			}
-			reason := truncateRunes(req.RemovalReasons[u.UserID], 300)
-			modified, err := a.contactDB.MarkEmployeeRecordRemoved(
-				c, u.UserID, now, reason, founderUserID, founderAccount, prevDeptNames,
-			)
+			record := &model.OrgEmployeeRecord{OrgCode: orgCode, EmployeeNo: u.EmployeeNo, UserID: u.UserID, Account: u.Account,
+				Nickname: u.Nickname, JobTitle: u.JobTitle, DeptNames: prevNames, Status: model.OrgEmployeeStatusRemoved,
+				RemovedAt: now, RemovedReason: truncateRunes(req.RemovalReasons[u.UserID], 300), RemovedByUserID: founderUserID,
+				RemovedByAccount: founderAccount, JoinedAt: now}
+			records, err := a.contactDB.ListUserEmployeeRecords(c, u.UserID)
 			if err != nil {
-				apiresp.GinError(c, errs.WrapMsg(err, "archive removed employee record failed"))
+				apiresp.GinError(c, err)
 				return
 			}
-			if modified == 0 {
-				// Ensure even a legacy org member without a prior active record gets an archived record.
-				empNo := strings.TrimSpace(u.EmployeeNo)
-				if empNo == "" {
-					if allocated, allocErr := a.contactDB.AllocateEmployeeNo(c); allocErr == nil {
-						empNo = allocated
-						u.EmployeeNo = empNo
-						updateFields["employee_no"] = empNo
+			found := false
+			for _, old := range records {
+				if old.Status == model.OrgEmployeeStatusActive {
+					write.Remove = record
+					found = true
+					break
+				}
+				if old.EmployeeNo == u.EmployeeNo && u.EmployeeNo != "" {
+					found = true
+				}
+			}
+			if !found {
+				if record.EmployeeNo == "" {
+					employeeNo, err := a.contactDB.AllocateEmployeeNo(c)
+					if err != nil {
+						apiresp.GinError(c, err)
+						return
 					}
+					record.EmployeeNo, u.EmployeeNo, write.EmployeeNo = employeeNo, employeeNo, employeeNo
 				}
-				if empNo != "" {
-					_ = a.contactDB.CreateEmployeeRecord(c, &model.OrgEmployeeRecord{
-						OrgCode:          orgCode,
-						EmployeeNo:       empNo,
-						UserID:           u.UserID,
-						Account:          u.Account,
-						Nickname:         u.Nickname,
-						JobTitle:         u.JobTitle,
-						DeptNames:        prevDeptNames,
-						Status:           model.OrgEmployeeStatusRemoved,
-						JoinedAt:         now,
-						RemovedAt:        now,
-						RemovedReason:    reason,
-						RemovedByUserID:  founderUserID,
-						RemovedByAccount: founderAccount,
-					})
-				}
+				record.RecordID = uuid.NewString()
+				write.Create = record
 			}
 		}
-
-		if !deptsChanged && !jobTitleChanged && len(updateFields) == 0 && len(nextDepts) == 0 {
-			continue
-		}
-
-		newTokens := model.BuildSearchTokens(u, deptNames...)
-		if len(updateFields) > 0 || !stringSlicesEqual(u.SearchTokens, newTokens) {
-			u.SearchTokens = newTokens
-			updateFields["search_tokens"] = newTokens
-			if err := a.userStorageHandler.UpdateProfile(c, u.UserID, u.Account, updateFields); err != nil {
-				apiresp.GinError(c, errs.WrapMsg(err, "update user org metadata failed"))
-				return
+		if deptsChanged || jobTitleChanged || write.EmployeeNo != "" || nowInOrg {
+			tokens := model.BuildSearchTokens(u, deptNames...)
+			if deptsChanged || jobTitleChanged || write.EmployeeNo != "" || !stringSlicesEqual(u.SearchTokens, tokens) {
+				write.Tokens = &tokens
 			}
-			updatedUsersCount++
+		}
+		if write.Tokens != nil || write.Create != nil || write.Remove != nil || write.Refresh != nil {
+			plan.Users = append(plan.Users, write)
 		}
 	}
 
-	// Broadcast real-time org.tree_updated event over Redis Pub/Sub to all online clients!
+	for id, target := range remap {
+		if id == target {
+			delete(remap, id)
+		}
+	}
+	a.commitOrgWrite(c, plan, compact)
+}
+
+func (a *ApiAdmin) saveOrgSettings(ctx context.Context, req applyOrgSnapshotReq) error {
+	if req.MemberVisibility != nil {
+		visibility := strings.TrimSpace(*req.MemberVisibility)
+		if visibility != model.OrgMemberVisibilityAll && visibility != model.OrgMemberVisibilityOwnDept {
+			return errs.ErrArgs.WrapMsg("memberVisibility must be 'all' or 'own_dept'")
+		}
+		if err := a.contactDB.SetOrgMemberVisibility(ctx, visibility); err != nil {
+			return err
+		}
+	}
+	if req.CrossDepartmentProfileDetails != nil {
+		if err := a.contactDB.SetCrossDepartmentProfileDetails(ctx, *req.CrossDepartmentProfileDetails); err != nil {
+			return err
+		}
+	}
+	if req.OrgTreeMemberCounts != nil {
+		return a.contactDB.SetOrgTreeMemberCounts(ctx, *req.OrgTreeMemberCounts)
+	}
+	return nil
+}
+
+func orgDepartmentRenamed(depts []string, previous, next map[string]string) bool {
+	for _, id := range depts {
+		if previous[id] != next[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func orgStructureChanged(previous, next []*model.OrgDepartment, before, after []*model.UserDepartmentMember) bool {
+	if len(previous) != len(next) || len(before) != len(after) {
+		return true
+	}
+	deptByID := make(map[string]*model.OrgDepartment, len(previous))
+	for _, dept := range previous {
+		deptByID[dept.DeptID] = dept
+	}
+	for _, dept := range next {
+		old := deptByID[dept.DeptID]
+		if old == nil || old.Name != dept.Name || old.DeptCode != dept.DeptCode || old.ParentID != dept.ParentID ||
+			old.SortOrder != dept.SortOrder || old.MemberVisibility != dept.MemberVisibility || old.AncestorPath != dept.AncestorPath {
+			return true
+		}
+	}
+	type memberKey struct{ dept, user string }
+	members := make(map[memberKey]*model.UserDepartmentMember, len(before))
+	for _, member := range before {
+		members[memberKey{member.DeptID, member.UserID}] = member
+	}
+	for _, member := range after {
+		old := members[memberKey{member.DeptID, member.UserID}]
+		if old == nil || old.IsLeader != member.IsLeader || old.SortOrder != member.SortOrder {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *ApiAdmin) loadChangedOrgUsers(ctx context.Context, previous, next map[string][]string, previousNames, nextNames map[string]string, updates []adminUserUpdateInput) ([]*model.User, map[string]bool, error) {
+	affected := make(map[string]bool)
+	required := make(map[string]bool)
+	for uid, old := range previous {
+		sort.Strings(old)
+		if !stringSlicesEqual(old, next[uid]) || orgDepartmentRenamed(next[uid], previousNames, nextNames) {
+			affected[uid] = true
+		}
+	}
+	for uid, depts := range next {
+		for _, id := range depts {
+			if _, found := slices.BinarySearch(previous[uid], id); !found {
+				affected[uid] = true
+				required[uid] = true
+			}
+		}
+	}
+	for _, update := range updates {
+		if uid := strings.TrimSpace(update.UserID); uid != "" {
+			affected[uid] = true
+			required[uid] = true
+		}
+	}
+	ids := make([]string, 0, len(affected))
+	for uid := range affected {
+		ids = append(ids, uid)
+	}
+	// Keep employee-number allocation stable when several users join in one request.
+	sort.Strings(ids)
+	users, err := a.findOrgUsersByID(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Slice(users, func(i, j int) bool {
+		if users[i].Account == users[j].Account {
+			return users[i].UserID < users[j].UserID
+		}
+		return users[i].Account < users[j].Account
+	})
+	return users, required, nil
+}
+
+func (a *ApiAdmin) findOrgUsersByID(ctx context.Context, ids []string) ([]*model.User, error) {
+	users := make([]*model.User, 0, len(ids))
+	for start := 0; start < len(ids); start += 1000 {
+		batch, err := a.userStorageHandler.FindByUserIDs(ctx, ids[start:min(start+1000, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, batch...)
+	}
+	return users, nil
+}
+
+func (a *ApiAdmin) finishOrgApply(c *gin.Context, appliedVersion int64, updatedUsersCount int, compact bool, remap map[string]string) {
 	notified := false
 	if a.eventHub != nil {
 		if err := a.eventHub.PublishOrgTreeUpdated(c, appliedVersion); err == nil {
 			notified = true
 		}
+	}
+	if compact {
+		apiresp.GinSuccess(c, gin.H{"treeVersion": appliedVersion, "notified": notified, "updatedUsersCount": updatedUsersCount, "departmentIDs": remap})
+		return
 	}
 
 	snapshot, err := a.buildOrgSnapshotData(c)

@@ -49,7 +49,7 @@ func (m *Meeting) NewCache() cache.Meeting {
 }
 
 func (m *Meeting) getMeetingInfoKey(meetingID string) string {
-	return cachekey.GetUserInfoKey(meetingID)
+	return cachekey.GetMeetingInfoKey(meetingID)
 }
 
 func (m *Meeting) GetMeetingByID(ctx context.Context, meetingID string) (*model.MeetingInfo, error) {

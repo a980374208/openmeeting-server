@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -44,6 +45,9 @@ type ApiAdmin struct {
 	config             *Config
 	tokenVerify        *token.Token
 	founders           map[string]struct{}
+	orgMu              sync.RWMutex
+	orgReader          *orgPageReader
+	orgJournal         orgWriteJournal
 }
 
 func buildFounderSet(configured []string, envRaw string) map[string]struct{} {
@@ -71,9 +75,11 @@ func NewAdminApi(
 	client rpcclient.User,
 	t *token.Token,
 	configuredFounders []string,
+	journal orgWriteJournal,
 ) *ApiAdmin {
 	return &ApiAdmin{
 		client:             client,
+		orgJournal:         journal,
 		userStorageHandler: userStorage,
 		contactDB:          contactDB,
 		rdb:                rdb,
@@ -206,9 +212,12 @@ func (a *ApiAdmin) AdminLogin(c *gin.Context) {
 		apiresp.GinError(c, errs.ErrNoPermission.WrapMsg("only server-designated organization founders can log in to the organization console"))
 		return
 	}
-	saltPasswd := securetools.VerifyPassword(req.Password, user.SaltValue)
-	if saltPasswd != user.Password {
-		apiresp.GinError(c, errs.WrapMsg(err, "wrong password or user account"))
+	if user.Status == model.UserStatusDisabled {
+		apiresp.GinError(c, errs.ErrNoPermission.WrapMsg("account is disabled"))
+		return
+	}
+	if !securetools.CheckPassword(req.Password, user.Password, user.SaltValue) {
+		apiresp.GinError(c, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account"))
 		return
 	}
 	adminToken, err := a.tokenVerify.CreateToken(user.UserID)
@@ -326,6 +335,11 @@ func (a *ApiAdmin) ImportUserByXlsx(c *gin.Context) {
 }
 
 func (a *ApiAdmin) importUsersWithOrg(c *gin.Context, users []definition.User) error {
+	a.orgMu.Lock()
+	defer a.orgMu.Unlock()
+	if err := a.finishPendingOrgWrite(c); err != nil {
+		return err
+	}
 	orgTouched := false
 	for _, user := range users {
 		account := strings.TrimSpace(user.Account)
@@ -429,6 +443,12 @@ func (a *ApiAdmin) importUsersWithOrg(c *gin.Context, users []definition.User) e
 }
 
 func (a *ApiAdmin) UpsertDepartment(c *gin.Context) {
+	a.orgMu.Lock()
+	defer a.orgMu.Unlock()
+	if err := a.finishPendingOrgWrite(c); err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
 	var req struct {
 		Path      string `json:"path"`
 		SortOrder int32  `json:"sortOrder"`
@@ -467,6 +487,10 @@ func (a *ApiAdmin) RegisterUser(c *gin.Context) {
 	account := strings.TrimSpace(req.Account)
 	if account == "" {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("account is required"))
+		return
+	}
+	if len(strings.TrimSpace(req.Password)) < 6 {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("password must be at least 6 characters"))
 		return
 	}
 	if existing, err := a.userStorageHandler.GetByAccount(c, account); err == nil && existing != nil {

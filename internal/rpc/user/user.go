@@ -17,6 +17,7 @@ package user
 import (
 	"context"
 	"errors"
+	"github.com/openimsdk/openmeeting-server/pkg/common"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/convert"
@@ -32,12 +33,14 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
 	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
+	sysConstant "github.com/openimsdk/protocol/constant"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/db/mongoutil"
 	"github.com/openimsdk/tools/db/redisutil"
 	registry "github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
+	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/utils/datautil"
 	"google.golang.org/grpc"
 	"strings"
@@ -151,9 +154,20 @@ func (s *userServer) UserLogin(ctx context.Context, req *pbuser.UserLoginReq) (*
 	if err != nil {
 		return resp, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account")
 	}
-	saltPasswd := securetools.VerifyPassword(req.Password, user.SaltValue)
-	if saltPasswd != user.Password {
+	if user.Status == model.UserStatusDisabled {
+		return resp, errs.ErrNoPermission.WrapMsg("account is disabled")
+	}
+	if !securetools.CheckPassword(req.Password, user.Password, user.SaltValue) {
 		return resp, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account")
+	}
+	if securetools.IsLegacyHash(user.Password) {
+		newHash, newSalt := securetools.HashPassword(req.Password)
+		if uErr := s.userStorageHandler.UpdateProfile(ctx, user.UserID, user.Account, map[string]any{
+			"password":   newHash,
+			"salt_value": newSalt,
+		}); uErr != nil {
+			log.ZWarn(ctx, "silent legacy password upgrade failed", uErr, "userID", user.UserID)
+		}
 	}
 	userToken, err := s.tokenVerify.CreateToken(user.UserID)
 	if err != nil {
@@ -209,8 +223,48 @@ func (s *userServer) GetUserInfo(ctx context.Context, req *pbuser.GetUserInfoReq
 	return resp, nil
 }
 
-func (s *userServer) UpdateUserPassword(context.Context, *pbuser.UpdateUserPasswordReq) (*pbuser.UpdateUserPasswordResp, error) {
+func resolveAuthenticatedUser(ctx context.Context, requested string) (string, error) {
+	targetUserID := strings.TrimSpace(requested)
+	if opVal, err := common.GetKeyFromContext(ctx, sysConstant.OpUserID); err == nil {
+		if opUserID, ok := opVal.(string); ok {
+			opUserID = strings.TrimSpace(opUserID)
+			if opUserID != "" {
+				if targetUserID != "" && targetUserID != opUserID {
+					return "", errs.ErrNoPermission.WrapMsg("userID does not match authenticated token user")
+				}
+				return opUserID, nil
+			}
+		}
+	}
+	return targetUserID, nil
+}
+
+func (s *userServer) UpdateUserPassword(ctx context.Context, req *pbuser.UpdateUserPasswordReq) (*pbuser.UpdateUserPasswordResp, error) {
 	resp := &pbuser.UpdateUserPasswordResp{}
+	if req == nil {
+		return resp, errs.ErrArgs.WrapMsg("request is nil")
+	}
+	targetUserID, err := resolveAuthenticatedUser(ctx, req.UserID)
+	if err != nil {
+		return resp, err
+	}
+	if targetUserID == "" {
+		return resp, errs.ErrArgs.WrapMsg("userID is required")
+	}
+	if len(strings.TrimSpace(req.Password)) < 6 {
+		return resp, errs.ErrArgs.WrapMsg("password must be at least 6 characters")
+	}
+	users, err := s.userStorageHandler.FindWithError(ctx, []string{targetUserID})
+	if err != nil || len(users) == 0 || users[0] == nil {
+		return resp, servererrs.ErrUserAccountNotFoundErr.WrapMsg("not found user")
+	}
+	newHash, newSalt := securetools.HashPassword(req.Password)
+	if err := s.userStorageHandler.UpdateProfile(ctx, targetUserID, users[0].Account, map[string]any{
+		"password":   newHash,
+		"salt_value": newSalt,
+	}); err != nil {
+		return resp, err
+	}
 	return resp, nil
 }
 
@@ -226,24 +280,29 @@ func (s *userServer) ClearUserToken(ctx context.Context, req *pbuser.ClearUserTo
 
 func (s *userServer) UserLogout(ctx context.Context, req *pbuser.LogoutReq) (*pbuser.LogoutResp, error) {
 	resp := &pbuser.LogoutResp{}
+	targetUserID, err := resolveAuthenticatedUser(ctx, req.UserID)
+	if err != nil {
+		return resp, err
+	}
+	if targetUserID == "" {
+		return resp, errs.ErrArgs.WrapMsg("userID is required")
+	}
 
-	if err := s.userStorageHandler.ClearUserToken(ctx, req.UserID); err != nil {
+	if err := s.userStorageHandler.ClearUserToken(ctx, targetUserID); err != nil {
 		return resp, errs.WrapMsg(err, "clear token failed")
 	}
 	if s.eventHub != nil {
-		_ = s.eventHub.PublishSessionKicked(ctx, req.UserID, "logout", "")
+		_ = s.eventHub.PublishSessionKicked(ctx, targetUserID, "logout", "")
 	}
 
 	// clean previous meeting
 	cleanMsg := &pbmeeting.CleanPreviousMeetingsReq{
-		UserID:     req.UserID,
+		UserID:     targetUserID,
 		Reason:     constant.KickOffLogout,
 		ReasonCode: int32(pbmeeting.KickOffReason_Logout),
 	}
 	if _, err := s.meetingRpc.Client.CleanPreviousMeetings(ctx, cleanMsg); err != nil {
-		if err != nil {
-			return nil, errs.WrapMsg(err, "clean meeting failed")
-		}
+		return nil, errs.WrapMsg(err, "clean meeting failed")
 	}
 
 	return resp, nil

@@ -33,7 +33,7 @@ type meetingServer struct {
 	rdb                   goredis.UniversalClient
 	eventHub              *events.Hub
 	agentLockMu           sync.Mutex
-	agentRoomLocks        map[string]*sync.Mutex
+	agentRoomLocks        map[string]*keyedMutexEntry
 	agentPendingClaims    map[string]pendingAgentClaim
 }
 
@@ -79,7 +79,7 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 		contactRpc:            contactClient,
 		rdb:                   rdb,
 		eventHub:              events.NewHub(rdb),
-		agentRoomLocks:        make(map[string]*sync.Mutex),
+		agentRoomLocks:        make(map[string]*keyedMutexEntry),
 		agentPendingClaims:    make(map[string]pendingAgentClaim),
 	}
 	pbmeeting.RegisterMeetingServiceServer(server, u)

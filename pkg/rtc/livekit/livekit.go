@@ -15,6 +15,7 @@ import (
 	"github.com/openimsdk/tools/mcontext"
 	"github.com/twitchtv/twirp"
 	"google.golang.org/protobuf/proto"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -60,7 +61,7 @@ func (x *LiveKit) GetJoinToken(ctx context.Context, roomID, identity string, met
 		if err != nil {
 			return "", "", errs.WrapMsg(err, "at.ToJWT failed")
 		}
-		log.ZDebug(ctx, "getJoinToken", "jwt", jwt)
+		log.ZDebug(ctx, "getJoinToken issued", "roomID", roomID, "identity", identity)
 		return jwt, x.getLiveURL(), nil
 	}
 	// generate jwt of the room
@@ -72,7 +73,7 @@ func (x *LiveKit) GetJoinToken(ctx context.Context, roomID, identity string, met
 	if err != nil {
 		return "", "", errs.WrapMsg(err, "at.ToJWT failed")
 	}
-	log.ZDebug(ctx, "getJoinToken", "jwt", jwt)
+	log.ZDebug(ctx, "getJoinToken issued", "roomID", roomID, "identity", identity)
 	return jwt, x.getLiveURL(), nil
 }
 
@@ -99,6 +100,21 @@ func (x *LiveKit) CreateRoom(ctx context.Context, meetingID, identify string, ro
 	})
 }
 
+func sanitizeRoomMetadataInput(roomMetaData any) any {
+	meta, ok := roomMetaData.(*meeting.MeetingMetadata)
+	if !ok || meta == nil {
+		return roomMetaData
+	}
+	cloned, ok := proto.Clone(meta).(*meeting.MeetingMetadata)
+	if !ok || cloned == nil {
+		return roomMetaData
+	}
+	if cloned.Detail != nil && cloned.Detail.Info != nil && cloned.Detail.Info.CreatorDefinedMeeting != nil {
+		cloned.Detail.Info.CreatorDefinedMeeting.Password = ""
+	}
+	return cloned
+}
+
 func (x *LiveKit) createRoom(ctx context.Context, meetingID, identify string, roomMetaData any, participantMetaData *meeting.ParticipantMetaData, userRpc *rpcclient.User, callback func(room *livekit.Room) *lksdk.RoomCallback) (sID, token, liveUrl string, err error) {
 	req := &livekit.CreateRoomRequest{
 		Name:            meetingID,
@@ -106,7 +122,8 @@ func (x *LiveKit) createRoom(ctx context.Context, meetingID, identify string, ro
 		MaxParticipants: 10000,
 	}
 	if roomMetaData != nil {
-		bytes, err := json.Marshal(&roomMetaData)
+		sanitized := sanitizeRoomMetadataInput(roomMetaData)
+		bytes, err := json.Marshal(&sanitized)
 		if err != nil {
 			return "", "", "", errs.Wrap(err)
 		}
@@ -188,7 +205,8 @@ func (x *LiveKit) GetRoomData(ctx context.Context, roomID string) (*meeting.Meet
 
 func (x *LiveKit) UpdateMetaData(ctx context.Context, updateData *meeting.MeetingMetadata) error {
 	meetingID := updateData.Detail.Info.SystemGenerated.MeetingID
-	bytes, err := json.Marshal(&updateData)
+	sanitized := sanitizeRoomMetadataInput(updateData)
+	bytes, err := json.Marshal(&sanitized)
 	if err != nil {
 		return errs.Wrap(err)
 	}
@@ -231,30 +249,50 @@ func (x *LiveKit) IsNotFound(err error) bool {
 }
 
 func (x *LiveKit) ToggleMimeStream(ctx context.Context, roomID, userID, mineType string, mute bool) error {
-	//participant, err := x.roomClient.GetParticipant(ctx, &livekit.RoomParticipantIdentity{Room: roomID, Identity: userID})
-	//if err != nil {
-	//	return errs.WrapMsg(err, "get room participant failed")
-	//}
-	//var sid string
-	//for _, track := range participant.Tracks {
-	//	log.ZDebug(ctx, "participant tracks:", track.MimeType, track.Sid, track.Type)
-	//	if strings.Contains(track.MimeType, mineType) {
-	//		sid = track.Sid
-	//		break
-	//	}
-	//	if sid == "" {
-	//		return errs.New("mine type not found", mineType)
-	//	}
-	//}
-	//_, err = x.roomClient.MutePublishedTrack(ctx, &livekit.MuteRoomTrackRequest{
-	//	Room:     roomID,
-	//	Identity: userID,
-	//	TrackSid: sid,
-	//	Muted:    mute,
-	//})
-	//if err != nil {
-	//	return errs.WrapMsg(err, "mute published track failed")
-	//}
+	participant, err := x.roomClient.GetParticipant(ctx, &livekit.RoomParticipantIdentity{Room: roomID, Identity: userID})
+	if err != nil {
+		if x.IsNotFound(err) {
+			return errs.ErrRecordNotFound.WrapMsg("participant not found", "roomID", roomID, "userID", userID)
+		}
+		return errs.WrapMsg(err, "get room participant failed")
+	}
+	kind := strings.ToLower(strings.TrimSpace(mineType))
+	var targetSids []string
+	for _, track := range participant.GetTracks() {
+		if track == nil || track.GetSid() == "" {
+			continue
+		}
+		matched := false
+		switch kind {
+		case "audio":
+			matched = track.GetType() == livekit.TrackType_AUDIO ||
+				strings.Contains(strings.ToLower(track.GetMimeType()), "audio")
+		case "video":
+			matched = (track.GetType() == livekit.TrackType_VIDEO && track.GetSource() != livekit.TrackSource_SCREEN_SHARE) ||
+				(strings.Contains(strings.ToLower(track.GetMimeType()), "video") && track.GetSource() != livekit.TrackSource_SCREEN_SHARE)
+		default:
+			matched = kind != "" && strings.Contains(strings.ToLower(track.GetMimeType()), kind)
+		}
+		if matched {
+			targetSids = append(targetSids, track.GetSid())
+		}
+	}
+	if len(targetSids) == 0 {
+		return errs.ErrRecordNotFound.WrapMsg("track not found", "mimeType", mineType)
+	}
+	for _, sid := range targetSids {
+		if _, err := x.roomClient.MutePublishedTrack(ctx, &livekit.MuteRoomTrackRequest{
+			Room:     roomID,
+			Identity: userID,
+			TrackSid: sid,
+			Muted:    mute,
+		}); err != nil {
+			if x.IsNotFound(err) {
+				return errs.ErrRecordNotFound.WrapMsg("track not found", "trackSid", sid)
+			}
+			return errs.WrapMsg(err, "mute published track failed")
+		}
+	}
 	return nil
 }
 

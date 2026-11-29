@@ -64,12 +64,12 @@ func (s *meetingServer) broadcastStreamOperateData(ctx context.Context, req *pbm
 		userMap[v] = true
 	}
 	for _, v := range StreamNotExistUserIDList {
-		if _, ok := userMap[v]; !ok {
+		if _, ok := userMap[v]; ok {
 			delete(userMap, v)
 		}
 	}
 	for _, v := range FailedUserIDList {
-		if _, ok := userMap[v]; !ok {
+		if _, ok := userMap[v]; ok {
 			delete(userMap, v)
 		}
 	}

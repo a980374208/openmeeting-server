@@ -19,7 +19,6 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/tools/db/tx"
 	"github.com/openimsdk/tools/errs"
-	"github.com/openimsdk/tools/utils/datautil"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/database"
@@ -81,9 +80,21 @@ func (u *UserStorageManager) Create(ctx context.Context, users []*model.User) (e
 		if err = u.db.Create(ctx, users); err != nil {
 			return err
 		}
-		return u.cache.DelUsersInfo(datautil.Slice(users, func(e *model.User) string {
-			return e.UserID
-		})...).ExecDel(ctx)
+		userIDs := make([]string, 0, len(users))
+		accounts := make([]string, 0, len(users))
+		for _, e := range users {
+			if e.UserID != "" {
+				userIDs = append(userIDs, e.UserID)
+			}
+			if e.Account != "" {
+				accounts = append(accounts, e.Account)
+			}
+		}
+		delCache := u.cache.DelUsersInfo(userIDs...)
+		if len(accounts) > 0 {
+			delCache = delCache.DelUsersByAccount(accounts...)
+		}
+		return delCache.ExecDel(ctx)
 	})
 }
 
@@ -131,11 +142,11 @@ func (u *UserStorageManager) UpdateProfile(ctx context.Context, userID string, a
 		if err := u.db.UpdateProfile(ctx, userID, update); err != nil {
 			return err
 		}
-		keys := []string{userID}
+		delCache := u.cache.DelUsersInfo(userID)
 		if account != "" {
-			keys = append(keys, account)
+			delCache = delCache.DelUsersByAccount(account)
 		}
-		return u.cache.DelUsersInfo(keys...).ExecDel(ctx)
+		return delCache.ExecDel(ctx)
 	})
 }
 
@@ -144,11 +155,11 @@ func (u *UserStorageManager) UpsertByAccount(ctx context.Context, user *model.Us
 		if err := u.db.UpsertByAccount(ctx, user); err != nil {
 			return err
 		}
-		keys := []string{user.Account}
+		delCache := u.cache.DelUsersByAccount(user.Account)
 		if user.UserID != "" {
-			keys = append(keys, user.UserID)
+			delCache = delCache.DelUsersInfo(user.UserID)
 		}
-		return u.cache.DelUsersInfo(keys...).ExecDel(ctx)
+		return delCache.ExecDel(ctx)
 	})
 }
 

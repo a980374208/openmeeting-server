@@ -7,15 +7,31 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/openimsdk/openmeeting-server/pkg/common/securetools"
+	"github.com/openimsdk/openmeeting-server/pkg/common/storage/database"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	"github.com/openimsdk/tools/errs"
 )
+
+type testOrgJournal struct{ p *orgWritePlan }
+
+func (j *testOrgJournal) Pending(context.Context) (*orgWritePlan, error) { return j.p, nil }
+func (j *testOrgJournal) Save(_ context.Context, p *orgWritePlan) error {
+	if j.p != nil {
+		return fmt.Errorf("pending write")
+	}
+	j.p = p
+	return nil
+}
+func (j *testOrgJournal) Finish(context.Context, string) error { j.p = nil; return nil }
 
 type stubUserController struct {
 	users           map[string]*model.User
@@ -91,25 +107,32 @@ func (s *stubUserController) UpsertByAccount(_ context.Context, user *model.User
 func (s *stubUserController) SearchByPrefix(_ context.Context, _ string, _ string, _ []string, _, _ int64) ([]*model.User, int64, error) {
 	return s.ListAll(context.Background(), "", 0, 100)
 }
-func (s *stubUserController) ListAll(_ context.Context, _ string, _, _ int64) ([]*model.User, int64, error) {
+func (s *stubUserController) ListAll(_ context.Context, _ string, offset, limit int64) ([]*model.User, int64, error) {
 	var out []*model.User
 	for _, u := range s.users {
 		out = append(out, u)
 	}
-	return out, int64(len(out)), nil
+	sort.Slice(out, func(i, j int) bool { return out[i].Account < out[j].Account })
+	total := int64(len(out))
+	if offset >= total {
+		return nil, total, nil
+	}
+	return out[offset:min(offset+limit, total)], total, nil
 }
 
 type stubContactDB struct {
-	depts            []*model.OrgDepartment
-	members          []*model.UserDepartmentMember
-	empRecords       []*model.OrgEmployeeRecord
-	version          int64
-	orgCode          string
-	memberVisibility string
-	deptSeq          int64
-	empSeq           int64
-	bumpCalls        int
-	replaceCalls     int
+	orgTreeMemberCounts           bool
+	crossDepartmentProfileDetails *bool
+	depts                         []*model.OrgDepartment
+	members                       []*model.UserDepartmentMember
+	empRecords                    []*model.OrgEmployeeRecord
+	version                       int64
+	orgCode                       string
+	memberVisibility              string
+	deptSeq                       int64
+	empSeq                        int64
+	bumpCalls                     int
+	replaceCalls                  int
 }
 
 func (s *stubContactDB) ListDepartments(_ context.Context) ([]*model.OrgDepartment, int64, error) {
@@ -162,18 +185,20 @@ func (s *stubContactDB) ListUserDepartments(_ context.Context, userID string) ([
 }
 func (s *stubContactDB) ReplaceOrgSnapshot(_ context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, minVersion int64) (int64, error) {
 	s.replaceCalls++
-	next := minVersion
-	if next <= s.version {
-		next = s.version + 1
+	if s.version == minVersion {
+		return minVersion, nil
+	}
+	if s.version > minVersion {
+		return 0, fmt.Errorf("replace org snapshot: %w", database.ErrOrgWriteSuperseded)
 	}
 	for _, d := range depts {
-		d.Version = next
-		d.UpdatedAt = next
+		d.Version = minVersion
+		d.UpdatedAt = minVersion
 	}
 	s.depts = depts
 	s.members = members
-	s.version = next
-	return next, nil
+	s.version = minVersion
+	return minVersion, nil
 }
 func (s *stubContactDB) BumpOrgTreeVersion(_ context.Context, minVersion int64) (int64, error) {
 	s.bumpCalls++
@@ -183,6 +208,20 @@ func (s *stubContactDB) BumpOrgTreeVersion(_ context.Context, minVersion int64) 
 		s.version++
 	}
 	return s.version, nil
+}
+func (s *stubContactDB) GetOrgTreeMemberCounts(_ context.Context) (bool, error) {
+	return s.orgTreeMemberCounts, nil
+}
+func (s *stubContactDB) SetOrgTreeMemberCounts(_ context.Context, show bool) error {
+	s.orgTreeMemberCounts = show
+	return nil
+}
+func (s *stubContactDB) GetCrossDepartmentProfileDetails(_ context.Context) (bool, error) {
+	return s.crossDepartmentProfileDetails == nil || *s.crossDepartmentProfileDetails, nil
+}
+func (s *stubContactDB) SetCrossDepartmentProfileDetails(_ context.Context, show bool) error {
+	s.crossDepartmentProfileDetails = &show
+	return nil
 }
 func (s *stubContactDB) GetOrgMemberVisibility(_ context.Context) (string, error) {
 	return model.NormalizeOrgMemberVisibility(s.memberVisibility), nil
@@ -206,6 +245,11 @@ func (s *stubContactDB) AllocateEmployeeNo(_ context.Context) (string, error) {
 	return fmt.Sprintf("E%05d", s.empSeq), nil
 }
 func (s *stubContactDB) CreateEmployeeRecord(_ context.Context, rec *model.OrgEmployeeRecord) error {
+	for _, old := range s.empRecords {
+		if rec.RecordID != "" && rec.RecordID == old.RecordID {
+			return nil
+		}
+	}
 	if rec.RecordID == "" {
 		rec.RecordID = fmt.Sprintf("rec_%d", len(s.empRecords)+1)
 	}
@@ -268,8 +312,11 @@ func (s *stubContactDB) GetRelation(_ context.Context, _, _ string) (*model.Cont
 	return nil, errs.ErrRecordNotFound
 }
 func (s *stubContactDB) UpsertRelation(_ context.Context, _ *model.ContactRelation) error { return nil }
-func (s *stubContactDB) RemoveRelation(_ context.Context, _, _ string) error             { return nil }
-func (s *stubContactDB) IsBlocked(_ context.Context, _, _ string) (bool, error)          { return false, nil }
+func (s *stubContactDB) EnsurePersonalContact(_ context.Context, _ string, _ string) (*model.ContactRelation, error) {
+	return nil, nil
+}
+func (s *stubContactDB) RemoveRelation(_ context.Context, _, _ string) error    { return nil }
+func (s *stubContactDB) IsBlocked(_ context.Context, _, _ string) (bool, error) { return false, nil }
 func (s *stubContactDB) ListGroups(_ context.Context, _ string) ([]*model.ContactGroup, error) {
 	return nil, nil
 }
@@ -302,6 +349,275 @@ func makeSeededUser(id, account, nickname, rawPass string) *model.User {
 	}
 }
 
+type settingsOnlyContact struct {
+	*stubContactDB
+	readFullOrg bool
+}
+
+func (s *settingsOnlyContact) ListAllDepartmentMembers(ctx context.Context) ([]*model.UserDepartmentMember, error) {
+	s.readFullOrg = true
+	return s.stubContactDB.ListAllDepartmentMembers(ctx)
+}
+
+func (s *settingsOnlyContact) ListAllEmployeeRecords(ctx context.Context) ([]*model.OrgEmployeeRecord, error) {
+	s.readFullOrg = true
+	return s.stubContactDB.ListAllEmployeeRecords(ctx)
+}
+
+func TestCompactOrgSettingsCommit(t *testing.T) {
+	founder := makeSeededUser("founder", "founder", "Founder", "password")
+	users := &stubUserController{users: map[string]*model.User{founder.UserID: founder}}
+	contacts := &settingsOnlyContact{stubContactDB: &stubContactDB{version: 5}}
+	tokens := token.New(1, "admin-test-secret")
+	api := NewAdminApi(users, contacts, nil, nil, rpcclient.User{}, tokens, []string{founder.Account}, &testOrgJournal{})
+	router := gin.New()
+	registerAdminRoutes(router, api)
+	jwt, err := tokens.CreateToken(founder.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/org/commit", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("token", jwt)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	first := commit(`{"expectedVersion":5,"orgTreeMemberCounts":true}`)
+	var response struct {
+		ErrCode int                        `json:"errCode"`
+		Data    map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &response); err != nil || first.Code != http.StatusOK || response.ErrCode != 0 {
+		t.Fatalf("compact commit HTTP %d: %s", first.Code, first.Body)
+	}
+	if _, present := response.Data["employeeRecords"]; present || contacts.readFullOrg {
+		t.Fatalf("settings commit read or returned a full organization: %s", first.Body)
+	}
+	if !contacts.orgTreeMemberCounts || contacts.version <= 5 {
+		t.Fatalf("settings or version were not saved, version=%d", contacts.version)
+	}
+	stale := commit(`{"expectedVersion":5,"orgTreeMemberCounts":false}`)
+	if stale.Code != http.StatusConflict || !contacts.orgTreeMemberCounts {
+		t.Fatalf("stale commit HTTP %d, settings=%t", stale.Code, contacts.orgTreeMemberCounts)
+	}
+}
+
+type failProfileWrite struct {
+	*stubUserController
+	fail bool
+}
+
+func (s *failProfileWrite) UpdateProfile(ctx context.Context, id, account string, fields map[string]any) error {
+	if s.fail {
+		s.fail = false
+		return fmt.Errorf("profile unavailable")
+	}
+	return s.stubUserController.UpdateProfile(ctx, id, account, fields)
+}
+func TestOrgWriteResumesAfterProfileFailure(t *testing.T) {
+	founder := makeSeededUser("founder", "owner", "Owner", "password")
+	users := &failProfileWrite{&stubUserController{users: map[string]*model.User{"founder": founder}}, true}
+	db := &stubContactDB{version: 5}
+	journal := &testOrgJournal{}
+	tokens := token.New(1, "test-secret")
+	jwt, err := tokens.CreateToken(founder.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := func() *httptest.ResponseRecorder {
+		// New API instance with the same persisted state simulates a restart.
+		api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, tokens, []string{"owner"}, journal)
+		router := gin.New()
+		registerAdminRoutes(router, api)
+		req := httptest.NewRequest(http.MethodPost, "/admin/org/commit", strings.NewReader(`{"expectedVersion":5,"departments":[{"deptID":"tmp_d","name":"team"}],"members":[{"deptID":"tmp_d","userID":"founder"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("token", jwt)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	first := commit()
+	if journal.p == nil || db.version != 5 || len(db.empRecords) != 1 || founder.EmployeeNo != "" {
+		t.Fatalf("unrecoverable first write: %s", first.Body)
+	}
+	planned, err := json.Marshal(journal.p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal.p = new(orgWritePlan)
+	if err := json.Unmarshal(planned, journal.p); err != nil {
+		t.Fatal(err)
+	}
+	second := commit()
+	if journal.p != nil || len(db.empRecords) != 1 || founder.EmployeeNo != db.empRecords[0].EmployeeNo || len(founder.PrimaryDeptIDs) != 1 ||
+		len(db.members) != 1 || db.members[0].DeptID != founder.PrimaryDeptIDs[0] || db.version <= 5 {
+		t.Fatalf("retry failed: %s", second.Body)
+	}
+}
+
+func TestOrgWriteCodecRoundTrip(t *testing.T) {
+	vis := model.OrgMemberVisibilityOwnDept
+	workDetails := false
+	treeCounts := true
+	title := "Principal"
+	depts := []string{"d1"}
+	tokens := []string{"tok1", "tok2"}
+	plan := &orgWritePlan{
+		RequestKey:  "req_abc",
+		Version:     42,
+		Visibility:  &vis,
+		WorkDetails: &workDetails,
+		TreeCounts:  &treeCounts,
+		Replace:     true,
+		Departments: []*model.OrgDepartment{{DeptID: "d1", DeptCode: "D00001", Name: "Eng", AncestorPath: "/"}},
+		Members:     []*model.UserDepartmentMember{{DeptID: "d1", UserID: "u1", IsLeader: true}},
+		Remap:       map[string]string{"tmp_1": "d1"},
+		Users: []orgUserWrite{
+			{
+				UserID: "u1", Account: "a1", Nickname: "Alice", EmployeeNo: "E00001",
+				Title: &title, Departments: &depts, Tokens: &tokens,
+				Create:  &model.OrgEmployeeRecord{RecordID: "r1", OrgCode: "O00001", EmployeeNo: "E00001", UserID: "u1", Status: model.OrgEmployeeStatusActive},
+				Remove:  &model.OrgEmployeeRecord{UserID: "u1", RemovedAt: 100, RemovedReason: "left", DeptNames: []string{"Old"}},
+				Refresh: &orgEmployeeUpdate{Title: "Principal", Departments: []string{"Eng"}},
+			},
+		},
+	}
+	raw, err := encodeOrgWritePlan(plan)
+	if err != nil {
+		t.Fatalf("encodeOrgWritePlan failed: %v", err)
+	}
+	decoded, err := decodeOrgWritePlan(raw)
+	if err != nil {
+		t.Fatalf("decodeOrgWritePlan failed: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, plan) {
+		t.Fatalf("decoded plan mismatch:\ngot:  %+v\nwant: %+v", decoded, plan)
+	}
+}
+
+func TestOrgWriteSupersededDoesNotBrickRecovery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	founder := makeSeededUser("founder", "owner", "Owner", "password")
+	users := &stubUserController{users: map[string]*model.User{"founder": founder}}
+	db := &stubContactDB{version: 10}
+	vis := model.OrgMemberVisibilityOwnDept
+	staleTokens := []string{"stale"}
+	journal := &testOrgJournal{
+		p: &orgWritePlan{
+			RequestKey: "stale_key",
+			Version:    5,
+			Visibility: &vis,
+			Replace:    true,
+			Users: []orgUserWrite{
+				{UserID: "founder", Account: "owner", EmployeeNo: "E99999", Tokens: &staleTokens},
+			},
+		},
+	}
+	tokens := token.New(1, "test-secret")
+	api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, tokens, []string{"owner"}, journal)
+
+	restored, _, err := api.resumeOrgWrite(context.Background())
+	if err != nil {
+		t.Fatalf("resumeOrgWrite should discard superseded plan without error, got: %v", err)
+	}
+	if restored != nil || journal.p != nil {
+		t.Fatalf("superseded journal should be cleared: restored=%+v journal=%+v", restored, journal.p)
+	}
+	if founder.EmployeeNo != "" || db.memberVisibility != "" {
+		t.Fatalf("superseded plan mutated state: empNo=%q vis=%q", founder.EmployeeNo, db.memberVisibility)
+	}
+
+	jwt, err := tokens.CreateToken(founder.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	registerAdminRoutes(router, api)
+	req := httptest.NewRequest(http.MethodPost, "/admin/org/commit", strings.NewReader(`{"expectedVersion":10,"departments":[{"deptID":"tmp_d","name":"team"}],"members":[{"deptID":"tmp_d","userID":"founder"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("token", jwt)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || db.version <= 10 || founder.EmployeeNo == "" {
+		t.Fatalf("subsequent commit failed after superseded recovery: HTTP %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestOrgWriteCompletedBeforeJournalFinishDoesNotOverwriteUser(t *testing.T) {
+	founder := makeSeededUser("founder", "owner", "NewName", "password")
+	founder.SearchTokens = []string{"new-tok"}
+	users := &stubUserController{users: map[string]*model.User{"founder": founder}}
+	db := &stubContactDB{version: 6}
+	oldTokens := []string{"old-tok"}
+	journal := &testOrgJournal{
+		p: &orgWritePlan{
+			RequestKey: "k6",
+			Version:    6,
+			Users: []orgUserWrite{
+				{UserID: "founder", Account: "owner", Nickname: "OldName", EmployeeNo: "E00001", Tokens: &oldTokens},
+			},
+		},
+	}
+	api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, token.New(1, "test-secret"), []string{"owner"}, journal)
+	restored, version, err := api.resumeOrgWrite(context.Background())
+	if err != nil || restored == nil || version != 6 || journal.p != nil {
+		t.Fatalf("expected clean finish for already-committed plan: restored=%+v ver=%d err=%v journal=%+v", restored, version, err, journal.p)
+	}
+	if founder.Nickname != "NewName" || !reflect.DeepEqual(founder.SearchTokens, []string{"new-tok"}) || founder.EmployeeNo != "" {
+		t.Fatalf("resume overwrote newer user fields: nick=%q tokens=%v empNo=%q", founder.Nickname, founder.SearchTokens, founder.EmployeeNo)
+	}
+}
+
+func TestOrgPagesReadRecoversPendingWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	founder := makeSeededUser("founder", "owner", "Owner", "password")
+	users := &failProfileWrite{&stubUserController{users: map[string]*model.User{"founder": founder}}, true}
+	db := &stubContactDB{version: 5}
+	journal := &testOrgJournal{}
+	tokens := token.New(1, "test-secret")
+	jwt, err := tokens.CreateToken(founder.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, tokens, []string{"owner"}, journal)
+	router := gin.New()
+	registerAdminRoutes(router, api)
+
+	commitReq := httptest.NewRequest(http.MethodPost, "/admin/org/commit", strings.NewReader(`{"expectedVersion":5,"departments":[{"deptID":"tmp_d","name":"team"}],"members":[{"deptID":"tmp_d","userID":"founder"}]}`))
+	commitReq.Header.Set("Content-Type", "application/json")
+	commitReq.Header.Set("token", jwt)
+	commitRec := httptest.NewRecorder()
+	router.ServeHTTP(commitRec, commitReq)
+	if journal.p == nil || db.version != 5 || len(db.empRecords) != 1 {
+		t.Fatalf("expected pending journal after injected failure: HTTP %d %s", commitRec.Code, commitRec.Body)
+	}
+
+	readReq := httptest.NewRequest(http.MethodGet, "/admin/org/memberships", nil)
+	readReq.Header.Set("token", jwt)
+	readRec := httptest.NewRecorder()
+	router.ServeHTTP(readRec, readReq)
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("memberships read failed: HTTP %d %s", readRec.Code, readRec.Body)
+	}
+	var resp struct {
+		ErrCode int `json:"errCode"`
+		Data    struct {
+			TreeVersion int64              `json:"treeVersion"`
+			Members     []orgMemberPayload `json:"members"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(readRec.Body.Bytes(), &resp); err != nil || resp.ErrCode != 0 {
+		t.Fatalf("bad memberships response: %v %s", err, readRec.Body)
+	}
+	if journal.p != nil || len(resp.Data.Members) != 1 || resp.Data.Members[0].UserID != "founder" ||
+		resp.Data.TreeVersion <= 5 || founder.EmployeeNo == "" || len(db.empRecords) != 1 {
+		t.Fatalf("paginated read did not recover pending write cleanly: resp=%+v empNo=%q recs=%d journal=%+v",
+			resp, founder.EmployeeNo, len(db.empRecords), journal.p)
+	}
+}
+
 func TestFounderAuthAndOrgApply(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -319,9 +635,13 @@ func TestFounderAuthAndOrgApply(t *testing.T) {
 			founder.UserID: "desktop-client-jwt-must-remain-untouched",
 		},
 	}
+	for i := 0; i < 10000; i++ {
+		id := fmt.Sprintf("filler-%05d", i)
+		userCtrl.users[id] = &model.User{UserID: id, Account: fmt.Sprintf("0%05d", i)}
+	}
 	contactDB := &stubContactDB{}
 	tok := token.New(1, "admin-test-secret")
-	apiAdmin := NewAdminApi(userCtrl, contactDB, nil, nil, rpcclient.User{}, tok, []string{"10000"})
+	apiAdmin := NewAdminApi(userCtrl, contactDB, nil, nil, rpcclient.User{}, tok, []string{"10000"}, &testOrgJournal{})
 
 	r := gin.New()
 	r.Use(gin.Recovery(), adminCorsHandler)
@@ -334,6 +654,7 @@ func TestFounderAuthAndOrgApply(t *testing.T) {
 	}{
 		{"/", "text/html"},
 		{"/admin/ui/app.js", "application/javascript"},
+		{"/admin/ui/locale.js", "application/javascript"},
 		{"/admin/ui/app.css", "text/css"},
 	} {
 		rec := httptest.NewRecorder()
@@ -585,4 +906,81 @@ func TestFounderAuthAndOrgApply(t *testing.T) {
 			t.Fatalf("unexpected dept visibility overrides: %+v", resp.Data.Departments)
 		}
 	}
+
+	t.Run("save organization across all user pages", func(t *testing.T) {
+		const memberCount = 10002
+		for id, user := range userCtrl.users {
+			if id == founder.UserID || id == normal.UserID {
+				continue
+			}
+			user.PrimaryDeptIDs = []string{dept2ID}
+			user.EmployeeNo = "E-" + id
+			user.SearchTokens = model.BuildSearchTokens(user, "研发部")
+			contactDB.members = append(contactDB.members, &model.UserDepartmentMember{DeptID: dept2ID, UserID: id})
+			contactDB.empRecords = append(contactDB.empRecords, &model.OrgEmployeeRecord{
+				EmployeeNo: user.EmployeeNo, UserID: id, Status: model.OrgEmployeeStatusActive,
+			})
+		}
+		request := func(method, path string, body []byte) []byte {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(method, path, bytes.NewReader(body))
+			req.Header.Set("token", adminJWT)
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s returned HTTP %d", method, path, rec.Code)
+			}
+			return rec.Body.Bytes()
+		}
+		var before struct {
+			ErrCode int
+			Data    struct {
+				applyOrgSnapshotReq
+				Users []adminUserPayload
+			}
+		}
+		if err := json.Unmarshal(request(http.MethodGet, "/admin/org/snapshot", nil), &before); err != nil ||
+			before.ErrCode != 0 || len(before.Data.Users) != memberCount || len(before.Data.Members) != memberCount {
+			t.Fatalf("snapshot lost users or memberships: err=%v code=%d users=%d members=%d",
+				err, before.ErrCode, len(before.Data.Users), len(before.Data.Members))
+		}
+		if before.Data.CrossDepartmentProfileDetails == nil || !*before.Data.CrossDepartmentProfileDetails {
+			t.Fatal("cross-department work details should be enabled by default")
+		}
+		if before.Data.OrgTreeMemberCounts == nil || *before.Data.OrgTreeMemberCounts {
+			t.Fatal("child-node counts should be the default")
+		}
+		show := false
+		before.Data.CrossDepartmentProfileDetails = &show
+		showCounts := true
+		before.Data.OrgTreeMemberCounts = &showCounts
+		title := "高级架构师"
+		before.Data.UserUpdates = []adminUserUpdateInput{{UserID: normal.UserID, JobTitle: &title}}
+		payload, err := json.Marshal(before.Data.applyOrgSnapshotReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var after struct {
+			ErrCode int
+			Data    struct {
+				OrgTreeMemberCounts bool
+				Members             []orgMemberPayload
+			}
+		}
+		if err := json.Unmarshal(request(http.MethodPost, "/admin/org/apply", payload), &after); err != nil ||
+			after.ErrCode != 0 || len(after.Data.Members) != memberCount {
+			t.Fatalf("full save lost memberships: err=%v code=%d members=%d", err, after.ErrCode, len(after.Data.Members))
+		}
+		if show, err := contactDB.GetCrossDepartmentProfileDetails(context.Background()); err != nil || show {
+			t.Fatalf("cross-department setting not saved: show=%v err=%v", show, err)
+		}
+		if !after.Data.OrgTreeMemberCounts {
+			t.Fatal("member-count display setting was not saved and returned")
+		}
+		if normal.JobTitle != title || normal.EmployeeNo != "E00003" {
+			t.Fatalf("later-page user job title=%q employee number=%q", normal.JobTitle, normal.EmployeeNo)
+		}
+	})
+
 }

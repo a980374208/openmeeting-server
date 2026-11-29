@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -112,18 +113,24 @@ func Start[T any](ctx context.Context, discovery *config2.Discovery, prometheusC
 	}
 
 	var (
-		netDone    = make(chan struct{}, 2)
-		netErr     error
-		httpServer *http.Server
+		netDone       = make(chan struct{}, 2)
+		netErr        error
+		httpServerPtr atomic.Pointer[http.Server]
 	)
 
 	go func() {
 		if prometheusConfig.Enable && prometheusPort != 0 {
 			metric.InitializeMetrics(srv)
 			// Create a HTTP server for prometheus.
-			httpServer = &http.Server{Handler: promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), Addr: fmt.Sprintf("0.0.0.0:%d", prometheusPort)}
-			if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				netErr = errs.WrapMsg(err, "prometheus start err", httpServer.Addr)
+			hs := &http.Server{
+				Handler:           promhttp.HandlerFor(reg, promhttp.HandlerOpts{}),
+				Addr:              fmt.Sprintf("0.0.0.0:%d", prometheusPort),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			httpServerPtr.Store(hs)
+			if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				netErr = errs.WrapMsg(err, "prometheus start err", hs.Addr)
 				netDone <- struct{}{}
 			}
 		}
@@ -138,20 +145,23 @@ func Start[T any](ctx context.Context, discovery *config2.Discovery, prometheusC
 	}()
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	select {
 	case <-sigs:
 		program.SIGTERMExit()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := gracefulStopWithCtx(ctx, srv.GracefulStop); err != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := gracefulStopWithCtx(stopCtx, srv.GracefulStop)
+		cancel()
+		if err != nil {
 			return err
 		}
-		ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		err := httpServer.Shutdown(ctx)
-		if err != nil {
-			return errs.WrapMsg(err, "shutdown err")
+		if hs := httpServerPtr.Load(); hs != nil {
+			httpCtx, httpCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			err = hs.Shutdown(httpCtx)
+			httpCancel()
+			if err != nil {
+				return errs.WrapMsg(err, "shutdown err")
+			}
 		}
 		return nil
 	case <-netDone:

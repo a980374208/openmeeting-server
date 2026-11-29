@@ -186,12 +186,17 @@ func TestRequestAgentToken_SuccessConflictAndHostTakeover(t *testing.T) {
 		t.Fatalf("expected RemoveParticipant call for %s, got %+v", resp.AgentIdentity, fake.removedIDs)
 	}
 
-	// 5. GetAgentStatus reports online agents.
+	// 5. GetAgentStatus reports online agents for active members and rejects outsiders.
 	fake.onlineAgents = []rtc.OnlineAgentInfo{
 		{Identity: takeoverResp.AgentIdentity, Name: "AI Agent", OwnerUserID: "host_1", State: "listening"},
 	}
-	statusResp, err := srv.GetAgentStatus(ctx, &agentrpc.GetAgentStatusReq{MeetingID: "100200300"})
+	statusResp, err := srv.GetAgentStatus(ctx, &agentrpc.GetAgentStatusReq{MeetingID: "100200300", UserID: "host_1"})
 	if err != nil || !statusResp.HasOnlineAgent || len(statusResp.Agents) != 1 {
 		t.Fatalf("unexpected status response: %+v, err=%v", statusResp, err)
+	}
+	if _, err := srv.GetAgentStatus(ctx, &agentrpc.GetAgentStatusReq{MeetingID: "100200300", UserID: "outsider_1"}); err == nil {
+		t.Fatalf("expected non-member GetAgentStatus to be rejected")
+	} else if codeErr, ok := errs.Unwrap(err).(errs.CodeError); !ok || codeErr.Code() != servererrs.MeetingAuthCheckError {
+		t.Fatalf("expected MeetingAuthCheckError for outsider, got %v", err)
 	}
 }

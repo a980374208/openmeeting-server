@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"fmt"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
@@ -49,7 +51,7 @@ func secretKey(secret string) jwt.Keyfunc {
 	}
 }
 
-func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) *gin.Engine {
+func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.Engine, *apiWs.Gateway) {
 	disCov.AddOption(mw.GrpcClient(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(fmt.Sprintf(`{"LoadBalancingPolicy": "%s"}`, "round_robin")))
 	gin.SetMode(gin.ReleaseMode)
@@ -73,10 +75,11 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) *gin.En
 	mwApi := apiMw.New(userRpc, userToken)
 	u := NewUserApi(userRpc)
 	ct := NewContactApi(contactRpc)
+	loginLimiter := apiMw.NewIPRateLimiter(30, time.Minute)
 	userRouterGroup := r.Group("/user")
 	{
-		userRouterGroup.POST("/register", u.UserRegister)
-		userRouterGroup.POST("/login", u.UserLogin)
+		// Public passwordless /user/register is disabled; account creation goes through /admin/user/register.
+		userRouterGroup.POST("/login", loginLimiter.Middleware(), u.UserLogin)
 		userRouterGroup.POST("/get_users_info", mwApi.CheckToken, u.GetUsersPublicInfo)
 		userRouterGroup.POST("/update_user_password", mwApi.CheckToken, u.UpdateUserPassword)
 		userRouterGroup.POST("/logout", mwApi.CheckToken, u.UserLogout)
@@ -139,5 +142,5 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) *gin.En
 		meetingRouterGroup.POST("/remove_participants", mwApi.CheckToken, m.RemoveMeetingParticipants)
 		meetingRouterGroup.POST("/set_meeting_host_info", mwApi.CheckToken, m.SetMeetingHostInfo)
 	}
-	return r
+	return r, wsGateway
 }

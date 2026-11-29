@@ -147,7 +147,7 @@ func (s *meetingServer) generateMeetingMetaData(ctx context.Context, info *model
 		Title:           info.Title,
 		ScheduledTime:   info.ScheduledTime,
 		MeetingDuration: info.MeetingDuration,
-		Password:        info.Password,
+		Password:        "",
 		TimeZone:        info.TimeZone,
 		HostUserID:      info.CreatorUserID,
 	}
@@ -279,7 +279,7 @@ func (s *meetingServer) generateMeetingMetaData4Create(ctx context.Context, req 
 		Title:           req.CreatorDefinedMeetingInfo.Title,
 		ScheduledTime:   req.CreatorDefinedMeetingInfo.ScheduledTime,
 		MeetingDuration: req.CreatorDefinedMeetingInfo.MeetingDuration,
-		Password:        req.CreatorDefinedMeetingInfo.Password,
+		Password:        "",
 		HostUserID:      req.CreatorUserID,
 	}
 	meetingInfo := &pbmeeting.MeetingInfo{

@@ -6,9 +6,11 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
 	adminweb "github.com/openimsdk/openmeeting-server/internal/api/admin/web"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache/redis"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/controller"
@@ -22,6 +24,7 @@ import (
 	"github.com/openimsdk/tools/db/redisutil"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
+	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/mw"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -80,7 +83,19 @@ func newAdminGinRouter(ctx context.Context, disCov discovery.SvcDiscoveryRegistr
 	user := userfind.NewMeeting(disCov, config.Share.RpcRegisterName.User)
 	userRpc := rpcclient.NewUser(user)
 	adminToken := token.New(config.AdminAPI.Expire, config.AdminAPI.Secret)
-	u := NewAdminApi(database, contactDB, rdb, events.NewHub(rdb), *userRpc, adminToken, config.AdminAPI.OrgFounders)
+	u := NewAdminApi(database, contactDB, rdb, events.NewHub(rdb), *userRpc, adminToken, config.AdminAPI.OrgFounders, mongoOrgJournal{mgoCli.GetDB().Collection("org_meta")})
+	u.orgReader = newOrgPageReader(mgoCli.GetDB())
+	if restored, version, err := u.resumeOrgWrite(ctx); err != nil {
+		return nil, errs.WrapMsg(err, "resume organization write")
+	} else if restored != nil && u.eventHub != nil {
+		_ = u.eventHub.PublishOrgTreeUpdated(ctx, version)
+	}
+	backfillCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err = u.backfillLegacyOrg(backfillCtx)
+	cancel()
+	if err != nil {
+		log.ZWarn(ctx, "legacy organization backfill failed", err)
+	}
 
 	registerAdminRoutes(r, u)
 	return r, nil
@@ -130,19 +145,26 @@ func registerAdminRoutes(r *gin.Engine, u *ApiAdmin) {
 		c.Data(http.StatusOK, ct, raw)
 	})
 
+	authLimiter := apiMw.NewIPRateLimiter(20, time.Minute)
 	adminRouterGroup := r.Group("/admin", ensureAdminOperationID)
 	{
 		// Public endpoints: founder login + self-service account registration
-		adminRouterGroup.POST("/login", u.AdminLogin)
-		adminRouterGroup.POST("/user/register", u.RegisterUser)
+		adminRouterGroup.POST("/login", authLimiter.Middleware(), u.AdminLogin)
+		adminRouterGroup.POST("/user/register", authLimiter.Middleware(), u.RegisterUser)
 
 		// Founder-only endpoints (verified against server-host orgFounders allowlist)
 		founderGroup := adminRouterGroup.Group("", u.RequireFounder)
+		founderGroup.Use(func(c *gin.Context) { c.Header("Cache-Control", "no-store") })
 		{
 			founderGroup.POST("/logout", u.AdminLogout)
 			founderGroup.GET("/me", u.GetMe)
 			founderGroup.GET("/org/snapshot", u.GetOrgSnapshot)
 			founderGroup.POST("/org/apply", u.ApplyOrgSnapshot)
+			founderGroup.GET("/org/overview", u.GetOrgOverview)
+			founderGroup.GET("/org/memberships", u.GetOrgMemberships)
+			founderGroup.POST("/org/users/query", u.QueryOrgUsers)
+			founderGroup.GET("/org/employee_records", u.GetOrgEmployeeRecords)
+			founderGroup.POST("/org/commit", u.CommitOrgChanges)
 			founderGroup.POST("/org/upsert_department", u.UpsertDepartment)
 			founderGroup.POST("/user/import/json", u.ImportUserByJson)
 			founderGroup.POST("/user/import/xlsx", u.ImportUserByXlsx)

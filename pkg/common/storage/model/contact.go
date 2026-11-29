@@ -3,12 +3,14 @@ package model
 const (
 	ContactSourceOrgColleague int32 = 1
 	ContactSourcePersonalAdd  int32 = 2
+	ContactSourceBlockOnly    int32 = 3
 )
 
 const (
-	ContactRequestPending  int32 = 0
-	ContactRequestAccepted int32 = 1
-	ContactRequestRejected int32 = 2
+	ContactRequestPending   int32 = 0
+	ContactRequestAccepted  int32 = 1
+	ContactRequestRejected  int32 = 2
+	ContactRequestAccepting int32 = 3
 )
 
 const (

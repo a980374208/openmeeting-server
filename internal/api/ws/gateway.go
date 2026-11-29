@@ -104,7 +104,9 @@ func (c *clientConn) enqueue(raw []byte) {
 	select {
 	case c.sendCh <- raw:
 	default:
-		// Slow consumer; drop oldest or close cleanly on next heartbeat.
+		// Slow consumer: close cleanly instead of silently dropping events so client reconnects via since_seq.
+		log.ZWarn(context.Background(), "ws slow consumer send buffer full; closing connection", nil, "userID", c.userID, "connID", c.id)
+		c.closeSignal()
 	}
 }
 
@@ -113,20 +115,28 @@ type Gateway struct {
 	rdb        goredis.UniversalClient
 	eventHub   *events.Hub
 	callClient callrpc.CallSignalingServiceClient
+	ctx        context.Context
+	cancel     context.CancelFunc
 
-	mu       sync.RWMutex
-	conns    map[string]map[string]*clientConn // userID -> connID -> conn
-	userSubs map[string]context.CancelFunc     // userID -> cancel per-user Redis subscription
+	mu         sync.RWMutex
+	conns      map[string]map[string]*clientConn // userID -> connID -> conn
+	userSubs   map[string]context.CancelFunc     // userID -> cancel per-user Redis subscription
+	userSubGen map[string]uint64
+	nextSubGen uint64
 }
 
 func NewGateway(rdb goredis.UniversalClient, callClient callrpc.CallSignalingServiceClient) *Gateway {
+	ctx, cancel := context.WithCancel(context.Background())
 	gw := &Gateway{
 		gatewayID:  "gw_" + uuid.New().String()[:8],
 		rdb:        rdb,
 		eventHub:   events.NewHub(rdb),
 		callClient: callClient,
+		ctx:        ctx,
+		cancel:     cancel,
 		conns:      make(map[string]map[string]*clientConn),
 		userSubs:   make(map[string]context.CancelFunc),
+		userSubGen: make(map[string]uint64),
 	}
 	if rdb != nil {
 		go gw.runGlobalPubSub()
@@ -134,21 +144,83 @@ func NewGateway(rdb goredis.UniversalClient, callClient callrpc.CallSignalingSer
 	return gw
 }
 
+func (g *Gateway) baseCtx() context.Context {
+	if g.ctx != nil {
+		return g.ctx
+	}
+	return context.Background()
+}
+
+func (g *Gateway) Close() {
+	if g.cancel != nil {
+		g.cancel()
+	}
+	g.mu.Lock()
+	for uid, cancel := range g.userSubs {
+		cancel()
+		delete(g.userSubs, uid)
+		delete(g.userSubGen, uid)
+	}
+	var active []*clientConn
+	for _, userConns := range g.conns {
+		for _, conn := range userConns {
+			active = append(active, conn)
+		}
+	}
+	g.conns = make(map[string]map[string]*clientConn)
+	g.mu.Unlock()
+	for _, conn := range active {
+		conn.closeSignal()
+		if conn.ws != nil {
+			_ = conn.ws.Close()
+		}
+	}
+}
+
 func (g *Gateway) runGlobalPubSub() {
-	ctx := context.Background()
-	sub := g.rdb.Subscribe(ctx, events.PresencePubSubChannel(), events.OrgBroadcastPubSubChannel())
-	defer sub.Close()
-	ch := sub.Channel()
-	for msg := range ch {
-		switch msg.Channel {
-		case events.PresencePubSubChannel():
-			var rec events.PresenceRecord
-			if err := json.Unmarshal([]byte(msg.Payload), &rec); err != nil {
-				continue
+	ctx := g.baseCtx()
+	backoff := 200 * time.Millisecond
+	for ctx.Err() == nil {
+		sub := g.rdb.Subscribe(ctx, events.PresencePubSubChannel(), events.OrgBroadcastPubSubChannel())
+		ch := sub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = sub.Close()
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					goto reconnect
+				}
+				backoff = 200 * time.Millisecond
+				switch msg.Channel {
+				case events.PresencePubSubChannel():
+					var rec events.PresenceRecord
+					if err := json.Unmarshal([]byte(msg.Payload), &rec); err != nil {
+						continue
+					}
+					g.fanoutPresence(rec)
+				case events.OrgBroadcastPubSubChannel():
+					g.broadcastRaw([]byte(msg.Payload))
+				}
 			}
-			g.fanoutPresence(rec)
-		case events.OrgBroadcastPubSubChannel():
-			g.broadcastRaw([]byte(msg.Payload))
+		}
+	reconnect:
+		_ = sub.Close()
+		if ctx.Err() != nil {
+			return
+		}
+		log.ZWarn(ctx, "ws global redis pubsub disconnected; reconnecting", nil, "backoff", backoff.String())
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > 5*time.Second {
+			backoff = 5 * time.Second
 		}
 	}
 }
@@ -182,26 +254,69 @@ func (g *Gateway) ensureUserSubscriptionLocked(userID string) <-chan struct{} {
 	if _, exists := g.userSubs[userID]; exists {
 		return nil
 	}
-	subCtx, cancel := context.WithCancel(context.Background())
+	subCtx, cancel := context.WithCancel(g.baseCtx())
+	if g.userSubs == nil {
+		g.userSubs = make(map[string]context.CancelFunc)
+	}
+	if g.userSubGen == nil {
+		g.userSubGen = make(map[string]uint64)
+	}
+	g.nextSubGen++
+	gen := g.nextSubGen
 	g.userSubs[userID] = cancel
+	g.userSubGen[userID] = gen
 	ready := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func() {
+		readyOnce.Do(func() { close(ready) })
+	}
 	go func() {
-		sub := g.rdb.Subscribe(subCtx, events.UserPubSubChannel(userID))
-		defer sub.Close()
-		// Wait for Redis SUBSCRIBE confirmation before signalling readiness so
-		// an immediate second login cannot beat Pub/Sub registration.
-		_, _ = sub.ReceiveTimeout(subCtx, 2*time.Second)
-		close(ready)
-		ch := sub.Channel()
-		for {
+		defer func() {
+			markReady()
+			g.mu.Lock()
+			if g.userSubGen[userID] == gen {
+				delete(g.userSubs, userID)
+				delete(g.userSubGen, userID)
+			}
+			g.mu.Unlock()
+		}()
+		backoff := 200 * time.Millisecond
+		for subCtx.Err() == nil {
+			sub := g.rdb.Subscribe(subCtx, events.UserPubSubChannel(userID))
+			// Wait for Redis SUBSCRIBE confirmation before signalling readiness so
+			// an immediate second login cannot beat Pub/Sub registration.
+			_, _ = sub.ReceiveTimeout(subCtx, 2*time.Second)
+			markReady()
+			ch := sub.Channel()
+			for subCtx.Err() == nil {
+				select {
+				case <-subCtx.Done():
+					_ = sub.Close()
+					return
+				case msg, ok := <-ch:
+					if !ok {
+						goto reconnectUser
+					}
+					backoff = 200 * time.Millisecond
+					g.deliverToUser(userID, []byte(msg.Payload))
+				}
+			}
+		reconnectUser:
+			_ = sub.Close()
+			if subCtx.Err() != nil {
+				return
+			}
+			log.ZWarn(subCtx, "ws user redis pubsub disconnected; reconnecting", nil, "userID", userID, "backoff", backoff.String())
+			timer := time.NewTimer(backoff)
 			select {
 			case <-subCtx.Done():
+				timer.Stop()
 				return
-			case msg, ok := <-ch:
-				if !ok {
-					return
-				}
-				g.deliverToUser(userID, []byte(msg.Payload))
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
 			}
 		}
 	}()

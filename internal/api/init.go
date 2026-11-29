@@ -68,7 +68,7 @@ func Start(ctx context.Context, index int, config *Config) error {
 		netErr  error
 	)
 
-	router := newGinRouter(client, config)
+	router, wsGateway := newGinRouter(client, config)
 	if config.API.Prometheus.Enable {
 		go func() {
 			p := ginprom.NewPrometheus("app", prommetrics.GetGinCusMetrics("Api"))
@@ -82,7 +82,12 @@ func Start(ctx context.Context, index int, config *Config) error {
 	}
 	address := net.JoinHostPort(network.GetListenIP(config.API.Api.ListenIP), strconv.Itoa(apiPort))
 
-	server := http.Server{Addr: address, Handler: router}
+	server := http.Server{
+		Addr:              address,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	log.CInfo(ctx, "API server is initializing", "address", address, "apiPort", apiPort, "prometheusPort", prometheusPort)
 	go func() {
 		err = server.ListenAndServe()
@@ -94,18 +99,24 @@ func Start(ctx context.Context, index int, config *Config) error {
 	}()
 
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
 	select {
 	case <-sigs:
 		program.SIGTERMExit()
-		err := server.Shutdown(ctx)
+		if wsGateway != nil {
+			wsGateway.Close()
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := server.Shutdown(shutdownCtx)
 		if err != nil {
 			return errs.WrapMsg(err, "shutdown err")
 		}
 	case <-netDone:
+		if wsGateway != nil {
+			wsGateway.Close()
+		}
 		close(netDone)
 		return netErr
 	}

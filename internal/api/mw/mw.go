@@ -1,7 +1,6 @@
 package mw
 
 import (
-	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -125,7 +124,7 @@ func (o *MW) isValidToken(c *gin.Context, userID, userToken string) error {
 		return servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting, please login again")
 	}
 	if resp.Token != "" && resp.Token != userToken {
-		log.ZDebug(context.Background(), "token not match", "redis token:", resp.Token, "request token", userToken)
+		log.ZDebug(c, "token not match", "userID", userID)
 		return servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting for login duplicated, please login again")
 	}
 	if resp.Token == "" || resp.Token != userToken {

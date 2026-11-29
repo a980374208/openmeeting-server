@@ -53,6 +53,82 @@ func toUserProfileDTO(u *model.User, deptNames map[string]string) contactrpc.Use
 	}
 }
 
+func directoryIdentity(u *model.User) contactrpc.UserProfileDTO {
+	return contactrpc.UserProfileDTO{UserID: u.UserID, Account: u.Account, Nickname: u.Nickname, AvatarURL: u.AvatarURL}
+}
+
+// A profile view belongs to the recipient of the DTO, including pushed events.
+type profileView struct {
+	viewer               string
+	names                map[string]string
+	own                  map[string]struct{}
+	restricted, showWork bool
+}
+
+func (s *userServer) profileView(ctx context.Context, viewer string) (profileView, error) {
+	v := profileView{viewer: strings.TrimSpace(viewer), names: map[string]string{}}
+	depts, _, err := s.contactDB.ListDepartments(ctx)
+	if err != nil {
+		return v, err
+	}
+	for _, d := range depts {
+		v.names[d.DeptID] = d.Name
+	}
+	hasOrg, all, own, err := s.resolveUserOrgVisibility(ctx, v.viewer, depts)
+	if err != nil {
+		return v, err
+	}
+	v.own, v.restricted = own, hasOrg && !all
+	v.showWork, err = s.contactDB.GetCrossDepartmentProfileDetails(ctx)
+	return v, err
+}
+
+func acceptedRelation(r *model.ContactRelation) bool {
+	return r != nil && (r.SourceType == model.ContactSourcePersonalAdd || r.SourceType == model.ContactSourceOrgColleague)
+}
+
+func (v profileView) project(u *model.User, accepted, discovery bool, shared bool) contactrpc.UserProfileDTO {
+	p := toUserProfileDTO(u, v.names)
+	if u == nil || u.UserID == v.viewer || v.viewer == "" {
+		return p
+	}
+	if v.restricted && !accepted {
+		if shared {
+			return orgScopedProfile(u, v.names, v.own)
+		}
+		limited := directoryIdentity(u)
+		if v.showWork && !discovery {
+			limited.EmployeeNo, limited.JobTitle = p.EmployeeNo, p.JobTitle
+			limited.PrimaryDeptIDs, limited.DepartmentNames = p.PrimaryDeptIDs, p.DepartmentNames
+		}
+		return limited
+	}
+	if !shared && !v.showWork {
+		p.EmployeeNo, p.JobTitle = "", ""
+		p.PrimaryDeptIDs, p.DepartmentNames = nil, nil
+	}
+	return p
+}
+
+// Use authoritative member links for the shared-department exception. A profile
+// can lag a directory update, so primary_dept_ids alone must not grant access.
+func (s *userServer) visibleProfile(ctx context.Context, v profileView, u *model.User, accepted, discovery bool) (contactrpc.UserProfileDTO, error) {
+	shared := false
+	if u != nil && u.UserID != v.viewer && len(v.own) > 0 && (v.restricted && !accepted || !v.showWork) {
+		links, err := s.contactDB.ListUserDepartments(ctx, u.UserID)
+		if err != nil {
+			return contactrpc.UserProfileDTO{}, err
+		}
+		for _, link := range links {
+			if _, ok := v.own[link.DeptID]; ok {
+				shared = true
+				break
+			}
+		}
+	}
+	return v.project(u, accepted, discovery, shared), nil
+}
+
 func toRelationDTO(rel *model.ContactRelation, profile *contactrpc.UserProfileDTO) contactrpc.ContactRelationDTO {
 	if rel == nil {
 		return contactrpc.ContactRelationDTO{}
@@ -86,11 +162,11 @@ func (s *userServer) GetUserProfile(ctx context.Context, req *contactrpc.GetUser
 	if len(users) == 0 {
 		return nil, servererrs.ErrUserIDNotFound.WrapMsg("user not found")
 	}
-	deptNames := s.deptNameMap(ctx)
-	resp := &contactrpc.GetUserProfileResp{
-		Profile: toUserProfileDTO(users[0], deptNames),
-	}
+	resp := &contactrpc.GetUserProfileResp{}
 	operatorID := strings.TrimSpace(req.OperatorUserID)
+	if operatorID == "" || operatorID == targetID {
+		resp.Profile = toUserProfileDTO(users[0], s.deptNameMap(ctx))
+	}
 	if operatorID != "" && operatorID == targetID {
 		// Only the user themselves can inspect their own historical employee numbers & org removal reasons.
 		if recs, err := s.contactDB.ListUserEmployeeRecords(ctx, targetID); err == nil && len(recs) > 0 {
@@ -111,9 +187,21 @@ func (s *userServer) GetUserProfile(ctx context.Context, req *contactrpc.GetUser
 			resp.OrgHistory = history
 		}
 	} else if operatorID != "" && operatorID != targetID {
-		if rel, err := s.contactDB.GetRelation(ctx, operatorID, targetID); err == nil && rel != nil {
+		rel, err := s.contactDB.GetRelation(ctx, operatorID, targetID)
+		if err != nil && !errs.ErrRecordNotFound.Is(err) {
+			return nil, err
+		}
+		if rel != nil {
 			dto := toRelationDTO(rel, nil)
 			resp.Relation = &dto
+		}
+		view, err := s.profileView(ctx, operatorID)
+		if err != nil {
+			return nil, err
+		}
+		resp.Profile, err = s.visibleProfile(ctx, view, users[0], acceptedRelation(rel), false)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return resp, nil
@@ -193,7 +281,20 @@ func (s *userServer) SearchDirectory(ctx context.Context, req *contactrpc.Search
 	if scope == "" {
 		scope = "all"
 	}
-	deptNames := s.deptNameMap(ctx)
+	if scope != "all" && scope != "org" && scope != "contacts" && scope != "exact" {
+		return nil, errs.ErrArgs.WrapMsg("invalid directory scope")
+	}
+	view, err := s.profileView(ctx, req.OperatorUserID)
+	if err != nil {
+		return nil, err
+	}
+	restricted, ownDeptSet := view.restricted, view.own
+	acceptedSet := map[string]struct{}{}
+	profile := func(u *model.User) (contactrpc.UserProfileDTO, error) {
+		_, isAccepted := acceptedSet[u.UserID]
+		accepted := scope == "contacts" || ((scope == "all" || scope == "exact") && isAccepted)
+		return s.visibleProfile(ctx, view, u, accepted, true)
+	}
 
 	// Exact account / employeeNo / email lookup allows discovering external accounts to send contact requests.
 	if scope == "exact" {
@@ -207,9 +308,22 @@ func (s *userServer) SearchDirectory(ctx context.Context, req *contactrpc.Search
 			}
 			return nil, err
 		}
+		if view.restricted && u.UserID != view.viewer && view.viewer != "" {
+			rel, err := s.contactDB.GetRelation(ctx, view.viewer, u.UserID)
+			if err != nil && !errs.ErrRecordNotFound.Is(err) {
+				return nil, err
+			}
+			if acceptedRelation(rel) {
+				acceptedSet[u.UserID] = struct{}{}
+			}
+		}
+		match, err := profile(u)
+		if err != nil {
+			return nil, err
+		}
 		return &contactrpc.SearchDirectoryResp{
 			Total: 1,
-			Users: []contactrpc.UserProfileDTO{toUserProfileDTO(u, deptNames)},
+			Users: []contactrpc.UserProfileDTO{match},
 		}, nil
 	}
 
@@ -221,52 +335,50 @@ func (s *userServer) SearchDirectory(ctx context.Context, req *contactrpc.Search
 		}
 		restrictIDs = make([]string, 0, len(rels))
 		for _, r := range rels {
-			if !r.IsBlocked {
+			if !r.IsBlocked && acceptedRelation(r) {
 				restrictIDs = append(restrictIDs, r.TargetUserID)
 			}
 		}
-	} else if (scope == "all" || scope == "org") && strings.TrimSpace(req.OperatorUserID) != "" {
-		depts, _, err := s.contactDB.ListDepartments(ctx)
-		if err != nil {
-			return nil, err
+	} else if restricted {
+		reqDept := strings.TrimSpace(req.DeptID)
+		if reqDept != "" {
+			if _, ok := ownDeptSet[reqDept]; !ok {
+				return &contactrpc.SearchDirectoryResp{Users: []contactrpc.UserProfileDTO{}}, nil
+			}
 		}
-		hasOrg, canViewAll, ownDeptSet, err := s.resolveUserOrgVisibility(ctx, req.OperatorUserID, depts)
-		if err != nil {
-			return nil, err
-		}
-		if hasOrg && !canViewAll {
-			reqDept := strings.TrimSpace(req.DeptID)
-			if reqDept != "" {
-				if _, ok := ownDeptSet[reqDept]; !ok {
-					return &contactrpc.SearchDirectoryResp{
-						Total: 0,
-						Users: []contactrpc.UserProfileDTO{},
-					}, nil
+		allowedSet := map[string]struct{}{view.viewer: {}}
+		for ownDeptID := range ownDeptSet {
+			for offset := int64(0); ; {
+				members, total, err := s.contactDB.ListDepartmentMembers(ctx, ownDeptID, offset, 200)
+				if err != nil {
+					return nil, err
+				}
+				for _, member := range members {
+					allowedSet[member.UserID] = struct{}{}
+				}
+				offset += int64(len(members))
+				if offset >= total || len(members) == 0 {
+					break
 				}
 			}
-			allowedSet := map[string]struct{}{strings.TrimSpace(req.OperatorUserID): {}}
-			for ownDeptID := range ownDeptSet {
-				if mems, _, merr := s.contactDB.ListDepartmentMembers(ctx, ownDeptID, 0, 200); merr == nil {
-					for _, m := range mems {
-						if m.UserID != "" {
-							allowedSet[m.UserID] = struct{}{}
-						}
+		}
+		if scope == "all" && reqDept == "" && view.viewer != "" {
+			rels, err := s.contactDB.ListRelations(ctx, view.viewer, 0)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range rels {
+				if acceptedRelation(r) && strings.TrimSpace(r.TargetUserID) != "" {
+					acceptedSet[r.TargetUserID] = struct{}{}
+					if !r.IsBlocked {
+						allowedSet[r.TargetUserID] = struct{}{}
 					}
 				}
 			}
-			if scope == "all" {
-				if rels, rerr := s.contactDB.ListRelations(ctx, req.OperatorUserID, 0); rerr == nil {
-					for _, r := range rels {
-						if !r.IsBlocked && r.TargetUserID != "" {
-							allowedSet[r.TargetUserID] = struct{}{}
-						}
-					}
-				}
-			}
-			restrictIDs = make([]string, 0, len(allowedSet))
-			for uid := range allowedSet {
-				restrictIDs = append(restrictIDs, uid)
-			}
+		}
+		restrictIDs = make([]string, 0, len(allowedSet))
+		for id := range allowedSet {
+			restrictIDs = append(restrictIDs, id)
 		}
 	}
 
@@ -278,13 +390,21 @@ func (s *userServer) SearchDirectory(ctx context.Context, req *contactrpc.Search
 	seen := make(map[string]struct{}, len(users))
 	for _, u := range users {
 		seen[u.UserID] = struct{}{}
-		out = append(out, toUserProfileDTO(u, deptNames))
+		p, err := profile(u)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
 	}
 	// If scope=="all" and keyword looks like an exact identifier not yet matched, append exact lookup.
 	if scope == "all" && keyword != "" && req.DeptID == "" && req.Offset == 0 {
 		if exact, err := s.userStorageHandler.TakeByExactIdentifier(ctx, keyword); err == nil && exact != nil {
 			if _, ok := seen[exact.UserID]; !ok {
-				out = append(out, toUserProfileDTO(exact, deptNames))
+				match, err := profile(exact)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, match)
 				total++
 			}
 		}
@@ -293,6 +413,17 @@ func (s *userServer) SearchDirectory(ctx context.Context, req *contactrpc.Search
 		Total: total,
 		Users: out,
 	}, nil
+}
+
+func orgScopedProfile(u *model.User, deptNames map[string]string, ownDeptSet map[string]struct{}) contactrpc.UserProfileDTO {
+	profile := *u
+	profile.PrimaryDeptIDs = nil
+	for _, id := range u.PrimaryDeptIDs {
+		if _, ok := ownDeptSet[id]; ok {
+			profile.PrimaryDeptIDs = append(profile.PrimaryDeptIDs, id)
+		}
+	}
+	return toUserProfileDTO(&profile, deptNames)
 }
 
 func (s *userServer) resolveUserOrgVisibility(
@@ -322,17 +453,26 @@ func (s *userServer) resolveUserOrgVisibility(
 		deptByID[d.DeptID] = d
 	}
 	ownDeptSet = make(map[string]struct{}, len(members))
+	returnRestricted := false
 	for _, m := range members {
 		d, ok := deptByID[m.DeptID]
 		if !ok {
 			continue
 		}
 		ownDeptSet[d.DeptID] = struct{}{}
-		if d.EffectiveMemberVisibility(orgDefault) == model.OrgMemberVisibilityAll {
-			canViewAll = true
+		visibility := orgDefault
+		for current, remaining := d, len(deptByID); current != nil && remaining > 0; remaining-- {
+			if override := model.NormalizeDeptMemberVisibility(current.MemberVisibility); override != model.OrgMemberVisibilityInherit {
+				visibility = override
+				break
+			}
+			current = deptByID[current.ParentID]
+		}
+		if visibility == model.OrgMemberVisibilityOwnDept {
+			returnRestricted = true
 		}
 	}
-	return len(ownDeptSet) > 0, canViewAll, ownDeptSet, nil
+	return len(ownDeptSet) > 0, !returnRestricted && len(ownDeptSet) > 0, ownDeptSet, nil
 }
 
 func (s *userServer) GetOrgTree(ctx context.Context, req *contactrpc.GetOrgTreeReq) (*contactrpc.GetOrgTreeResp, error) {
@@ -349,10 +489,9 @@ func (s *userServer) GetOrgTree(ctx context.Context, req *contactrpc.GetOrgTreeR
 		}, nil
 	}
 	effectiveVisibility := model.OrgMemberVisibilityAll
-	// Only users who belong to the organization directory receive the org tree,
-	// and all org members always see the full org hierarchy regardless of member visibility policy.
+	var visibleDeptIDs, countableDeptIDs map[string]struct{}
 	if strings.TrimSpace(req.OperatorUserID) != "" {
-		hasOrg, canViewAll, _, err := s.resolveUserOrgVisibility(ctx, req.OperatorUserID, depts)
+		hasOrg, canViewAll, ownDeptSet, err := s.resolveUserOrgVisibility(ctx, req.OperatorUserID, depts)
 		if err != nil {
 			return nil, err
 		}
@@ -365,9 +504,24 @@ func (s *userServer) GetOrgTree(ctx context.Context, req *contactrpc.GetOrgTreeR
 		}
 		if !canViewAll {
 			effectiveVisibility = model.OrgMemberVisibilityOwnDept
+			countableDeptIDs = ownDeptSet
+			parents := make(map[string]string, len(depts))
+			for _, dept := range depts {
+				parents[dept.DeptID] = dept.ParentID
+			}
+			visibleDeptIDs = make(map[string]struct{})
+			for id := range ownDeptSet {
+				for current := id; current != ""; current = parents[current] {
+					if _, seen := visibleDeptIDs[current]; seen {
+						break
+					}
+					visibleDeptIDs[current] = struct{}{}
+				}
+			}
 		}
 	}
-	if req.ClientVersion > 0 && req.ClientVersion == version {
+	// Restricted responses must replace cached full trees even if the version is unchanged.
+	if visibleDeptIDs == nil && req.ClientVersion > 0 && req.ClientVersion == version {
 		return &contactrpc.GetOrgTreeResp{
 			TreeVersion:      version,
 			NotModified:      true,
@@ -377,6 +531,11 @@ func (s *userServer) GetOrgTree(ctx context.Context, req *contactrpc.GetOrgTreeR
 	}
 	out := make([]contactrpc.OrgDepartmentDTO, 0, len(depts))
 	for _, d := range depts {
+		if visibleDeptIDs != nil {
+			if _, visible := visibleDeptIDs[d.DeptID]; !visible {
+				continue
+			}
+		}
 		out = append(out, contactrpc.OrgDepartmentDTO{
 			DeptID:           d.DeptID,
 			DeptCode:         d.DeptCode,
@@ -388,6 +547,17 @@ func (s *userServer) GetOrgTree(ctx context.Context, req *contactrpc.GetOrgTreeR
 			Version:          d.Version,
 		})
 	}
+	showMemberCounts, err := s.contactDB.GetOrgTreeMemberCounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if showMemberCounts {
+		members, err := s.contactDB.ListAllDepartmentMembers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		setDescendantMemberCounts(out, members, countableDeptIDs)
+	}
 	return &contactrpc.GetOrgTreeResp{
 		TreeVersion:      version,
 		NotModified:      false,
@@ -396,29 +566,59 @@ func (s *userServer) GetOrgTree(ctx context.Context, req *contactrpc.GetOrgTreeR
 	}, nil
 }
 
+// Count unique users in visible descendants only. An ancestor may be visible
+// for navigation while its own membership remains restricted.
+func setDescendantMemberCounts(depts []contactrpc.OrgDepartmentDTO, members []*model.UserDepartmentMember, countableDeptIDs map[string]struct{}) {
+	parents := make(map[string]string, len(depts))
+	usersByAncestor := make(map[string]map[string]struct{})
+	for _, dept := range depts {
+		parents[dept.DeptID] = dept.ParentID
+	}
+	for _, dept := range depts {
+		if _, exists := parents[dept.ParentID]; exists {
+			usersByAncestor[dept.ParentID] = make(map[string]struct{})
+		}
+	}
+	for _, member := range members {
+		if countableDeptIDs != nil {
+			if _, allowed := countableDeptIDs[member.DeptID]; !allowed {
+				continue
+			}
+		}
+		for ancestor, remaining := parents[member.DeptID], len(parents); ancestor != "" && remaining > 0; remaining-- {
+			if users := usersByAncestor[ancestor]; users != nil && member.UserID != "" {
+				users[member.UserID] = struct{}{}
+			}
+			ancestor = parents[ancestor]
+		}
+	}
+	for i := range depts {
+		if users, hasChildren := usersByAncestor[depts[i].DeptID]; hasChildren || depts[i].ParentID == "" {
+			count := len(users)
+			depts[i].DescendantMemberCount = &count
+		}
+	}
+}
+
 func (s *userServer) GetDeptMembers(ctx context.Context, req *contactrpc.GetDeptMembersReq) (*contactrpc.GetDeptMembersResp, error) {
 	deptID := strings.TrimSpace(req.DeptID)
 	if deptID == "" {
 		return nil, errs.ErrArgs.WrapMsg("deptID is required")
 	}
+	view, err := s.profileView(ctx, req.OperatorUserID)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(req.OperatorUserID) != "" {
-		depts, _, err := s.contactDB.ListDepartments(ctx)
-		if err != nil {
-			return nil, err
-		}
-		hasOrg, canViewAll, ownDeptSet, err := s.resolveUserOrgVisibility(ctx, req.OperatorUserID, depts)
-		if err != nil {
-			return nil, err
-		}
-		if !hasOrg {
+		if len(view.own) == 0 {
 			return &contactrpc.GetDeptMembersResp{
 				DeptID:  deptID,
 				Total:   0,
 				Members: []contactrpc.DeptMemberDTO{},
 			}, nil
 		}
-		if !canViewAll {
-			if _, ok := ownDeptSet[deptID]; !ok {
+		if view.restricted {
+			if _, ok := view.own[deptID]; !ok {
 				return &contactrpc.GetDeptMembersResp{
 					DeptID:     deptID,
 					Total:      0,
@@ -444,18 +644,27 @@ func (s *userServer) GetDeptMembers(ctx context.Context, req *contactrpc.GetDept
 	for _, u := range users {
 		userMap[u.UserID] = u
 	}
-	deptNames := s.deptNameMap(ctx)
 	out := make([]contactrpc.DeptMemberDTO, 0, len(members))
 	for _, m := range members {
 		u := userMap[m.UserID]
 		if u == nil || u.Status == model.UserStatusDisabled {
 			continue
 		}
+		// This row already proves membership in the requested department.
+		_, shared := view.own[deptID]
+		profile := view.project(u, false, true, shared)
+		if !shared && !view.showWork && len(view.own) > 0 {
+			// A colleague listed in another department may also share one with the viewer.
+			profile, err = s.visibleProfile(ctx, view, u, false, true)
+			if err != nil {
+				return nil, err
+			}
+		}
 		out = append(out, contactrpc.DeptMemberDTO{
 			DeptID:    m.DeptID,
 			IsLeader:  m.IsLeader,
 			SortOrder: m.SortOrder,
-			Profile:   toUserProfileDTO(u, deptNames),
+			Profile:   profile,
 		})
 	}
 	return &contactrpc.GetDeptMembersResp{
@@ -484,7 +693,7 @@ func (s *userServer) SyncContactSnapshot(ctx context.Context, req *contactrpc.Sy
 	}
 	var pendingCount int64
 	for _, r := range reqs {
-		if r.ToUserID == userID && r.Status == model.ContactRequestPending {
+		if r.ToUserID == userID && (r.Status == model.ContactRequestPending || r.Status == model.ContactRequestAccepting) {
 			pendingCount++
 		}
 	}
@@ -501,12 +710,18 @@ func (s *userServer) SyncContactSnapshot(ctx context.Context, req *contactrpc.Sy
 	for _, u := range users {
 		userMap[u.UserID] = u
 	}
-	deptNames := s.deptNameMap(ctx)
+	view, err := s.profileView(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	contactDTOs := make([]contactrpc.ContactRelationDTO, 0, len(rels))
 	for _, r := range rels {
 		var prof *contactrpc.UserProfileDTO
 		if u := userMap[r.TargetUserID]; u != nil {
-			p := toUserProfileDTO(u, deptNames)
+			p, err := s.visibleProfile(ctx, view, u, acceptedRelation(r), false)
+			if err != nil {
+				return nil, err
+			}
 			prof = &p
 		}
 		contactDTOs = append(contactDTOs, toRelationDTO(r, prof))
@@ -548,21 +763,26 @@ func (s *userServer) UpsertContactRelation(ctx context.Context, req *contactrpc.
 	}
 	rel := existing
 	if rel == nil {
-		inSameOrg, _ := s.contactDB.AreInSameOrgDirectory(ctx, ownerID, targetID)
-		isBlocking := req.IsBlocked != nil && *req.IsBlocked
-		// External accounts require ContactRequest approval unless merely blocking them.
-		if !inSameOrg && !isBlocking {
-			return nil, servererrs.ErrContactNotFound.WrapMsg("external user must be added via contact request first")
-		}
-		source := model.ContactSourceOrgColleague
-		if !inSameOrg {
-			source = model.ContactSourcePersonalAdd
+		if req.IsBlocked == nil || !*req.IsBlocked ||
+			(req.IsFavorite != nil && *req.IsFavorite) ||
+			(req.Remark != nil && strings.TrimSpace(*req.Remark) != "") ||
+			(req.HasGroupIDs && len(req.GroupIDs) > 0) {
+			return nil, servererrs.ErrContactNotFound.WrapMsg("an accepted contact request is required")
 		}
 		rel = &model.ContactRelation{
-			OwnerUserID:  ownerID,
-			TargetUserID: targetID,
-			SourceType:   source,
-			GroupIDs:     []string{},
+			OwnerUserID: ownerID, TargetUserID: targetID,
+			SourceType: model.ContactSourceBlockOnly, GroupIDs: []string{},
+		}
+	} else if rel.SourceType == model.ContactSourceBlockOnly {
+		if req.IsBlocked != nil && !*req.IsBlocked {
+			_, err := s.RemoveContactRelation(ctx, &contactrpc.RemoveContactRelationReq{OwnerUserID: ownerID, TargetUserID: targetID})
+			return &contactrpc.UpsertContactRelationResp{}, err
+		}
+		if req.IsBlocked == nil ||
+			(req.IsFavorite != nil && *req.IsFavorite) ||
+			(req.Remark != nil && strings.TrimSpace(*req.Remark) != "") ||
+			(req.HasGroupIDs && len(req.GroupIDs) > 0) {
+			return nil, servererrs.ErrContactNotFound.WrapMsg("an accepted contact request is required")
 		}
 	}
 	if req.Remark != nil {
@@ -581,11 +801,17 @@ func (s *userServer) UpsertContactRelation(ctx context.Context, req *contactrpc.
 	if req.HasGroupIDs {
 		rel.GroupIDs = append([]string(nil), req.GroupIDs...)
 	}
+	view, err := s.profileView(ctx, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	prof, err := s.visibleProfile(ctx, view, targetUsers[0], acceptedRelation(rel), false)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.contactDB.UpsertRelation(ctx, rel); err != nil {
 		return nil, err
 	}
-	deptNames := s.deptNameMap(ctx)
-	prof := toUserProfileDTO(targetUsers[0], deptNames)
 	dto := toRelationDTO(rel, &prof)
 	if s.eventHub != nil {
 		_, _ = s.eventHub.PublishDurableEvent(ctx, ownerID, events.TypeContactRelationUpdated, dto)
@@ -703,32 +929,18 @@ func (s *userServer) SendContactRequest(ctx context.Context, req *contactrpc.Sen
 	if blocked {
 		return nil, servererrs.ErrContactBlocked.WrapMsg("cannot send contact request")
 	}
-	deptNames := s.deptNameMap(ctx)
-	// Same organization colleagues do not require approval; auto-add to sender's frequent contacts.
-	if sameOrg, _ := s.contactDB.AreInSameOrgDirectory(ctx, fromID, toID); sameOrg {
-		rel := &model.ContactRelation{
-			OwnerUserID:  fromID,
-			TargetUserID: toID,
-			SourceType:   model.ContactSourceOrgColleague,
-			GroupIDs:     []string{},
-		}
-		if err := s.contactDB.UpsertRelation(ctx, rel); err != nil {
-			return nil, err
-		}
-		prof := toUserProfileDTO(userMap[toID], deptNames)
-		dto := toRelationDTO(rel, &prof)
-		if s.eventHub != nil {
-			_, _ = s.eventHub.PublishDurableEvent(ctx, fromID, events.TypeContactRelationUpdated, dto)
-		}
-		return &contactrpc.SendContactRequestResp{
-			AutoAccepted: true,
-			Relation:     &dto,
-		}, nil
+	sender, err := s.profileView(ctx, fromID)
+	if err != nil {
+		return nil, err
 	}
-
-	// Deduplicate pending request
-	if pending, err := s.contactDB.FindPendingRequest(ctx, fromID, toID); err == nil && pending != nil {
-		dto := s.buildRequestDTO(pending, userMap, deptNames)
+	senderProfiles, err := s.contactProfiles(ctx, sender, userMap, false)
+	if err != nil {
+		return nil, err
+	}
+	if pending, err := s.contactDB.FindPendingRequest(ctx, fromID, toID); err != nil {
+		return nil, err
+	} else if pending != nil {
+		dto := s.buildRequestDTO(pending, senderProfiles)
 		return &contactrpc.SendContactRequestResp{Request: &dto}, nil
 	}
 
@@ -744,12 +956,20 @@ func (s *userServer) SendContactRequest(ctx context.Context, req *contactrpc.Sen
 		Status:     model.ContactRequestPending,
 		CreatedAt:  time.Now().UnixMilli(),
 	}
+	recipient, err := s.profileView(ctx, toID)
+	if err != nil {
+		return nil, err
+	}
+	recipientProfiles, err := s.contactProfiles(ctx, recipient, userMap, false)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.contactDB.CreateRequest(ctx, record); err != nil {
 		return nil, err
 	}
-	dto := s.buildRequestDTO(record, userMap, deptNames)
+	dto := s.buildRequestDTO(record, senderProfiles)
 	if s.eventHub != nil {
-		_, _ = s.eventHub.PublishDurableEvent(ctx, toID, events.TypeContactRequestReceived, dto)
+		_, _ = s.eventHub.PublishDurableEvent(ctx, toID, events.TypeContactRequestReceived, s.buildRequestDTO(record, recipientProfiles))
 	}
 	return &contactrpc.SendContactRequestResp{Request: &dto}, nil
 }
@@ -770,15 +990,61 @@ func (s *userServer) HandleContactRequest(ctx context.Context, req *contactrpc.H
 	if record.ToUserID != opID {
 		return nil, servererrs.ErrMeetingAuthCheck.WrapMsg("not authorized to handle this contact request")
 	}
-	if record.Status != model.ContactRequestPending {
+	if record.Status != model.ContactRequestPending && !(req.Accept && record.Status == model.ContactRequestAccepting) {
 		return nil, servererrs.ErrContactRequestAlreadyHandled.WrapMsg("contact request already handled")
 	}
+
+	now := time.Now().UnixMilli()
 	newStatus := model.ContactRequestRejected
 	if req.Accept {
 		newStatus = model.ContactRequestAccepted
+		if record.Status == model.ContactRequestPending {
+			claimed, err := s.contactDB.UpdateRequestStatus(ctx, reqID, model.ContactRequestPending, model.ContactRequestAccepting, 0)
+			if err != nil {
+				return nil, err
+			}
+			if !claimed {
+				return nil, servererrs.ErrContactRequestAlreadyHandled.WrapMsg("contact request is being handled")
+			}
+			record.Status = model.ContactRequestAccepting
+		}
 	}
-	now := time.Now().UnixMilli()
-	updated, err := s.contactDB.UpdateRequestStatus(ctx, reqID, model.ContactRequestPending, newStatus, now)
+	users, err := s.userStorageHandler.FindByUserIDs(ctx, []string{record.FromUserID, record.ToUserID})
+	if err != nil {
+		return nil, err
+	}
+	userMap := make(map[string]*model.User, len(users))
+	for _, u := range users {
+		userMap[u.UserID] = u
+	}
+	recipient, err := s.profileView(ctx, opID)
+	if err != nil {
+		return nil, err
+	}
+	fromView, err := s.profileView(ctx, record.FromUserID)
+	if err != nil {
+		return nil, err
+	}
+	forRecipient, err := s.contactProfiles(ctx, recipient, userMap, req.Accept)
+	if err != nil {
+		return nil, err
+	}
+	forSender, err := s.contactProfiles(ctx, fromView, userMap, req.Accept)
+	if err != nil {
+		return nil, err
+	}
+	var relTo, relFrom *model.ContactRelation
+	if req.Accept {
+		relTo, err = s.contactDB.EnsurePersonalContact(ctx, record.ToUserID, record.FromUserID)
+		if err != nil {
+			return nil, err
+		}
+		relFrom, err = s.contactDB.EnsurePersonalContact(ctx, record.FromUserID, record.ToUserID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	updated, err := s.contactDB.UpdateRequestStatus(ctx, reqID, record.Status, newStatus, now)
 	if err != nil {
 		return nil, err
 	}
@@ -787,53 +1053,20 @@ func (s *userServer) HandleContactRequest(ctx context.Context, req *contactrpc.H
 	}
 	record.Status = newStatus
 	record.HandledAt = now
-
-	users, _ := s.userStorageHandler.FindByUserIDs(ctx, []string{record.FromUserID, record.ToUserID})
-	userMap := make(map[string]*model.User, len(users))
-	for _, u := range users {
-		userMap[u.UserID] = u
-	}
-	deptNames := s.deptNameMap(ctx)
-	reqDTO := s.buildRequestDTO(record, userMap, deptNames)
+	reqDTO := s.buildRequestDTO(record, forRecipient)
 
 	var relDTO *contactrpc.ContactRelationDTO
 	if req.Accept {
-		// Create mutual personal contact relations
-		relTo := &model.ContactRelation{
-			OwnerUserID:  record.ToUserID,
-			TargetUserID: record.FromUserID,
-			SourceType:   model.ContactSourcePersonalAdd,
-			GroupIDs:     []string{},
-		}
-		relFrom := &model.ContactRelation{
-			OwnerUserID:  record.FromUserID,
-			TargetUserID: record.ToUserID,
-			SourceType:   model.ContactSourcePersonalAdd,
-			GroupIDs:     []string{},
-		}
-		_ = s.contactDB.UpsertRelation(ctx, relTo)
-		_ = s.contactDB.UpsertRelation(ctx, relFrom)
-
-		var fromProf *contactrpc.UserProfileDTO
-		if u := userMap[record.FromUserID]; u != nil {
-			p := toUserProfileDTO(u, deptNames)
-			fromProf = &p
-		}
-		d := toRelationDTO(relTo, fromProf)
+		d := toRelationDTO(relTo, forRecipient[record.FromUserID])
 		relDTO = &d
 
 		if s.eventHub != nil {
-			var toProf *contactrpc.UserProfileDTO
-			if u := userMap[record.ToUserID]; u != nil {
-				p := toUserProfileDTO(u, deptNames)
-				toProf = &p
-			}
-			_, _ = s.eventHub.PublishDurableEvent(ctx, record.FromUserID, events.TypeContactRelationUpdated, toRelationDTO(relFrom, toProf))
+			_, _ = s.eventHub.PublishDurableEvent(ctx, record.FromUserID, events.TypeContactRelationUpdated, toRelationDTO(relFrom, forSender[record.ToUserID]))
 			_, _ = s.eventHub.PublishDurableEvent(ctx, record.ToUserID, events.TypeContactRelationUpdated, d)
 		}
 	}
 	if s.eventHub != nil {
-		_, _ = s.eventHub.PublishDurableEvent(ctx, record.FromUserID, events.TypeContactRequestHandled, reqDTO)
+		_, _ = s.eventHub.PublishDurableEvent(ctx, record.FromUserID, events.TypeContactRequestHandled, s.buildRequestDTO(record, forSender))
 		_, _ = s.eventHub.PublishDurableEvent(ctx, record.ToUserID, events.TypeContactRequestHandled, reqDTO)
 	}
 	return &contactrpc.HandleContactRequestResp{
@@ -869,14 +1102,35 @@ func (s *userServer) ListContactRequests(ctx context.Context, req *contactrpc.Li
 	for _, u := range users {
 		userMap[u.UserID] = u
 	}
-	deptNames := s.deptNameMap(ctx)
+	view, err := s.profileView(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	rels, err := s.contactDB.ListRelations(ctx, userID, 0)
+	if err != nil {
+		return nil, err
+	}
+	acceptedPeers := make(map[string]bool, len(rels))
+	for _, r := range rels {
+		if acceptedRelation(r) {
+			acceptedPeers[r.TargetUserID] = true
+		}
+	}
+	profiles := make(map[string]*contactrpc.UserProfileDTO, len(userMap))
+	for id, u := range userMap {
+		p, err := s.visibleProfile(ctx, view, u, acceptedPeers[id], false)
+		if err != nil {
+			return nil, err
+		}
+		profiles[id] = &p
+	}
 	out := make([]contactrpc.ContactRequestDTO, 0, len(records))
 	var pendingCount int64
 	for _, r := range records {
-		if r.ToUserID == userID && r.Status == model.ContactRequestPending {
+		if r.ToUserID == userID && (r.Status == model.ContactRequestPending || r.Status == model.ContactRequestAccepting) {
 			pendingCount++
 		}
-		out = append(out, s.buildRequestDTO(r, userMap, deptNames))
+		out = append(out, s.buildRequestDTO(r, profiles))
 	}
 	return &contactrpc.ListContactRequestsResp{
 		Requests:     out,
@@ -892,23 +1146,33 @@ func (s *userServer) CheckBlocked(ctx context.Context, req *contactrpc.CheckBloc
 	return &contactrpc.CheckBlockedResp{Blocked: blocked}, nil
 }
 
-func (s *userServer) buildRequestDTO(r *model.ContactRequest, userMap map[string]*model.User, deptNames map[string]string) contactrpc.ContactRequestDTO {
+func (s *userServer) contactProfiles(ctx context.Context, view profileView, users map[string]*model.User, accepted bool) (map[string]*contactrpc.UserProfileDTO, error) {
+	profiles := make(map[string]*contactrpc.UserProfileDTO, len(users))
+	for id, u := range users {
+		p, err := s.visibleProfile(ctx, view, u, accepted, false)
+		if err != nil {
+			return nil, err
+		}
+		profiles[id] = &p
+	}
+	return profiles, nil
+}
+
+func (s *userServer) buildRequestDTO(r *model.ContactRequest, profiles map[string]*contactrpc.UserProfileDTO) contactrpc.ContactRequestDTO {
+	status := r.Status
+	if status == model.ContactRequestAccepting {
+		status = model.ContactRequestPending
+	}
 	dto := contactrpc.ContactRequestDTO{
 		RequestID:   r.RequestID,
 		FromUserID:  r.FromUserID,
 		ToUserID:    r.ToUserID,
 		Greeting:    r.Greeting,
-		Status:      r.Status,
+		Status:      status,
 		CreatedAtMs: r.CreatedAt,
 		HandledAtMs: r.HandledAt,
 	}
-	if u := userMap[r.FromUserID]; u != nil {
-		p := toUserProfileDTO(u, deptNames)
-		dto.FromProfile = &p
-	}
-	if u := userMap[r.ToUserID]; u != nil {
-		p := toUserProfileDTO(u, deptNames)
-		dto.ToProfile = &p
-	}
+	dto.FromProfile = profiles[r.FromUserID]
+	dto.ToProfile = profiles[r.ToUserID]
 	return dto
 }

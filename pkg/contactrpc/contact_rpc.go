@@ -43,14 +43,15 @@ type UserProfileDTO struct {
 }
 
 type OrgDepartmentDTO struct {
-	DeptID           string `json:"deptID"`
-	DeptCode         string `json:"deptCode,omitempty"`
-	ParentID         string `json:"parentID"`
-	Name             string `json:"name"`
-	AncestorPath     string `json:"ancestorPath"`
-	SortOrder        int32  `json:"sortOrder"`
-	MemberVisibility string `json:"memberVisibility,omitempty"`
-	Version          int64  `json:"version"`
+	DescendantMemberCount *int   `json:"descendantMemberCount,omitempty"`
+	DeptID                string `json:"deptID"`
+	DeptCode              string `json:"deptCode,omitempty"`
+	ParentID              string `json:"parentID"`
+	Name                  string `json:"name"`
+	AncestorPath          string `json:"ancestorPath"`
+	SortOrder             int32  `json:"sortOrder"`
+	MemberVisibility      string `json:"memberVisibility,omitempty"`
+	Version               int64  `json:"version"`
 }
 
 type OrgEmployeeRecordDTO struct {

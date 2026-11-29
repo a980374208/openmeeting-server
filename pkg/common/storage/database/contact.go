@@ -2,9 +2,12 @@ package database
 
 import (
 	"context"
+	"errors"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 )
+
+var ErrOrgWriteSuperseded = errors.New("organization write was superseded")
 
 type Contact interface {
 	// Organization tree
@@ -18,6 +21,10 @@ type Contact interface {
 	ListUserDepartments(ctx context.Context, userID string) ([]*model.UserDepartmentMember, error)
 	ReplaceOrgSnapshot(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, minVersion int64) (int64, error)
 	BumpOrgTreeVersion(ctx context.Context, minVersion int64) (int64, error)
+	GetOrgTreeMemberCounts(ctx context.Context) (bool, error)
+	SetOrgTreeMemberCounts(ctx context.Context, show bool) error
+	GetCrossDepartmentProfileDetails(ctx context.Context) (bool, error)
+	SetCrossDepartmentProfileDetails(ctx context.Context, show bool) error
 	GetOrgMemberVisibility(ctx context.Context) (string, error)
 	SetOrgMemberVisibility(ctx context.Context, visibility string) error
 	EnsureOrgCode(ctx context.Context) (string, error)
@@ -33,6 +40,7 @@ type Contact interface {
 	// Personal contacts & groups
 	ListRelations(ctx context.Context, ownerUserID string, updatedAfterMs int64) ([]*model.ContactRelation, error)
 	GetRelation(ctx context.Context, ownerUserID, targetUserID string) (*model.ContactRelation, error)
+	EnsurePersonalContact(ctx context.Context, ownerUserID, targetUserID string) (*model.ContactRelation, error)
 	UpsertRelation(ctx context.Context, rel *model.ContactRelation) error
 	RemoveRelation(ctx context.Context, ownerUserID, targetUserID string) error
 	IsBlocked(ctx context.Context, ownerUserID, targetUserID string) (bool, error)
@@ -41,7 +49,7 @@ type Contact interface {
 	UpsertGroup(ctx context.Context, group *model.ContactGroup) error
 	DeleteGroup(ctx context.Context, ownerUserID, groupID string) error
 
-	// Contact requests (for external / cross-boundary accounts)
+	// Contact requests
 	CreateRequest(ctx context.Context, req *model.ContactRequest) error
 	GetRequest(ctx context.Context, requestID string) (*model.ContactRequest, error)
 	FindPendingRequest(ctx context.Context, fromUserID, toUserID string) (*model.ContactRequest, error)

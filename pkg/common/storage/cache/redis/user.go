@@ -72,6 +72,10 @@ func (u *User) getUserInfoKey(userID string) string {
 	return cachekey.GetUserInfoKey(userID)
 }
 
+func (u *User) getUserAccountInfoKey(account string) string {
+	return cachekey.GetUserAccountInfoKey(account)
+}
+
 func (u *User) getUserGlobalRecvMsgOptKey(userID string) string {
 	return cachekey.GetUserGlobalRecvMsgOptKey(userID)
 }
@@ -87,16 +91,31 @@ func (u *User) GetUsersInfo(ctx context.Context, userIDs []string) ([]*model.Use
 func (u *User) DelUsersInfo(userIDs ...string) cache.User {
 	keys := make([]string, 0, len(userIDs))
 	for _, userID := range userIDs {
-		keys = append(keys, u.getUserInfoKey(userID))
+		if userID != "" {
+			keys = append(keys, u.getUserInfoKey(userID))
+		}
 	}
-	cache := u.NewCache()
-	cache.AddKeys(keys...)
+	c := u.NewCache()
+	c.AddKeys(keys...)
 
-	return cache
+	return c
+}
+
+func (u *User) DelUsersByAccount(accounts ...string) cache.User {
+	keys := make([]string, 0, len(accounts))
+	for _, account := range accounts {
+		if account != "" {
+			keys = append(keys, u.getUserAccountInfoKey(account))
+		}
+	}
+	c := u.NewCache()
+	c.AddKeys(keys...)
+
+	return c
 }
 
 func (u *User) GetUserByAccount(ctx context.Context, account string) (*model.User, error) {
-	return getCache(ctx, u.rcClient, u.getUserInfoKey(account), u.expireTime, func(ctx context.Context) (*model.User, error) {
+	return getCache(ctx, u.rcClient, u.getUserAccountInfoKey(account), u.expireTime, func(ctx context.Context) (*model.User, error) {
 		return u.userDB.TakeByAccount(ctx, account)
 	})
 }

@@ -33,18 +33,37 @@ type pendingAgentClaim struct {
 	ExpiresAt time.Time                  `json:"expiresAt"`
 }
 
-func (s *meetingServer) getRoomAgentLock(meetingID string) *sync.Mutex {
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (s *meetingServer) lockRoomAgent(meetingID string) func() {
 	s.agentLockMu.Lock()
-	defer s.agentLockMu.Unlock()
 	if s.agentRoomLocks == nil {
-		s.agentRoomLocks = make(map[string]*sync.Mutex)
+		s.agentRoomLocks = make(map[string]*keyedMutexEntry)
 	}
-	mu, ok := s.agentRoomLocks[meetingID]
+	entry, ok := s.agentRoomLocks[meetingID]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.agentRoomLocks[meetingID] = mu
+		entry = &keyedMutexEntry{}
+		s.agentRoomLocks[meetingID] = entry
 	}
-	return mu
+	entry.refs++
+	s.agentLockMu.Unlock()
+
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			s.agentLockMu.Lock()
+			entry.refs--
+			if entry.refs <= 0 && s.agentRoomLocks[meetingID] == entry {
+				delete(s.agentRoomLocks, meetingID)
+			}
+			s.agentLockMu.Unlock()
+		})
+	}
 }
 
 func (s *meetingServer) acquireDistributedAgentLock(ctx context.Context, meetingID string) (func(), error) {
@@ -234,9 +253,8 @@ func (s *meetingServer) RequestAgentToken(ctx context.Context, req *agentrpc.Req
 	}
 
 	// Serialize concurrent claims per room.
-	roomMu := s.getRoomAgentLock(meetingID)
-	roomMu.Lock()
-	defer roomMu.Unlock()
+	unlockRoom := s.lockRoomAgent(meetingID)
+	defer unlockRoom()
 
 	releaseDistLock, err := s.acquireDistributedAgentLock(ctx, meetingID)
 	if err != nil {
@@ -345,6 +363,29 @@ func (s *meetingServer) GetAgentStatus(ctx context.Context, req *agentrpc.GetAge
 	}
 	meetingID := strings.TrimSpace(req.MeetingID)
 	resp.MeetingID = meetingID
+
+	userID, err := resolveAuthenticatedUserID(ctx, req.UserID)
+	if err != nil {
+		return resp, err
+	}
+	if userID == "" {
+		return resp, servererrs.ErrMeetingAuthCheck.WrapMsg("authenticated user is required to query agent status")
+	}
+
+	dbCreatorUserID := ""
+	if s.meetingStorageHandler != nil {
+		if dbInfo, dErr := s.meetingStorageHandler.TakeWithError(ctx, meetingID); dErr == nil && dbInfo != nil {
+			dbCreatorUserID = dbInfo.CreatorUserID
+		}
+	}
+	metaData, _ := s.meetingRtc.GetRoomData(ctx, meetingID)
+	member, err := s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
+	if err != nil {
+		return resp, errs.WrapMsg(err, "verify room membership failed")
+	}
+	if !member {
+		return resp, servererrs.ErrMeetingAuthCheck.WrapMsg("only active meeting participants can query agent status")
+	}
 
 	agents, err := s.meetingRtc.ListOnlineAgents(ctx, meetingID)
 	if err != nil {

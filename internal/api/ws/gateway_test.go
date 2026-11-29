@@ -73,3 +73,26 @@ func TestDeliverToUserSanitizesSessionKickedAndRespectsKeepToken(t *testing.T) {
 	default:
 	}
 }
+
+func TestSlowConsumerClosesConnectionInsteadOfDroppingFrames(t *testing.T) {
+	conn := &clientConn{
+		id:      "conn_slow",
+		userID:  "u_slow",
+		sendCh:  make(chan []byte, 1),
+		closeCh: make(chan struct{}),
+	}
+	conn.enqueue([]byte(`{"type":"first"}`))
+	select {
+	case <-conn.closeCh:
+		t.Fatalf("closeCh must stay open while buffer has capacity")
+	default:
+	}
+
+	// Second enqueue overflows buffer and must close the connection cleanly so client recovers via since_seq.
+	conn.enqueue([]byte(`{"type":"overflow"}`))
+	select {
+	case <-conn.closeCh:
+	default:
+		t.Fatalf("expected slow consumer enqueue overflow to close connection")
+	}
+}

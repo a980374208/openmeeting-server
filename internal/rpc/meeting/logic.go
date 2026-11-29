@@ -44,12 +44,12 @@ func (s *meetingServer) setSelfPersonalSetting(ctx context.Context, metaData *pb
 		personalData.PersonalSetting.MicrophoneOnEntry = req.MicrophoneOnEntry.Value
 	}
 	toggle := s.checkUserEnableCamera(metaData.Detail.Setting, personalData)
-	if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, video, !toggle); err != nil {
+	if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, video, !toggle); err != nil && !errs.ErrRecordNotFound.Is(err) {
 		return errs.WrapMsg(err, "toggle camera stream failed")
 	}
 
 	toggle = s.checkUserEnableMicrophone(metaData.Detail.Setting, personalData)
-	if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, audio, !toggle); err != nil {
+	if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, audio, !toggle); err != nil && !errs.ErrRecordNotFound.Is(err) {
 		return errs.WrapMsg(err, "toggle microphone stream failed")
 	}
 
@@ -104,14 +104,14 @@ func (s *meetingServer) setParticipantPersonalSetting(ctx context.Context, metaD
 	)
 	if cameraOn = s.checkUserEnableCamera(metaData.Detail.Setting, personalData); !cameraOn {
 		// no need to care the scene that turning on the camera
-		if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, video, true); err != nil {
+		if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, video, true); err != nil && !errs.ErrRecordNotFound.Is(err) {
 			return errs.WrapMsg(err, "toggle camera stream failed")
 		}
 	}
 
 	if microphoneOn = s.checkUserEnableMicrophone(metaData.Detail.Setting, personalData); !microphoneOn {
 		// no need to care the scene that turning on the microphone
-		if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, audio, true); err != nil {
+		if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, audio, true); err != nil && !errs.ErrRecordNotFound.Is(err) {
 			return errs.WrapMsg(err, "toggle microphone stream failed")
 		}
 	}
