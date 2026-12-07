@@ -26,8 +26,16 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid transparent;
-  font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.15s ease;
+  font-size: 13px; font-weight: 600; cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease, opacity 0.14s ease;
   background: transparent; color: var(--text);
+}
+.btn:active:not(:disabled) { transform: scale(0.98); }
+.btn.is-busy::before {
+  content: ""; width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+  display: inline-block; flex-shrink: 0;
+  animation: btnSpin 0.65s linear infinite;
 }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-sm { height: 30px; padding: 0 11px; font-size: 12.5px; border-radius: 7px; }
@@ -88,7 +96,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .alert-error { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
 
 /* App Layout */
-.app-shell { display: flex; flex-direction: column; height: 100vh; }
+.app-shell { display: flex; flex-direction: column; height: 100vh; position: relative; }
+.top-sync-bar {
+  position: relative; height: 2px; width: 100%; overflow: hidden; flex-shrink: 0;
+  background: transparent; opacity: 0; pointer-events: none;
+  transition: opacity 0.16s ease;
+}
+.top-sync-bar::after {
+  content: ""; position: absolute; inset: 0 auto 0 0; width: 32%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  transform: translateX(-100%);
+}
+.top-sync-bar.is-active { opacity: 1; }
+.top-sync-bar.is-active::after { animation: syncSweep 1.1s ease-in-out infinite; }
 .topbar {
   min-height: 54px; background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 8px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 20px; flex-shrink: 0;
@@ -114,9 +134,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .dirty-bar {
   background: var(--warn-bg); border-bottom: 1px solid var(--warn-border);
   padding: 10px 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  animation: slideDownIn 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .dirty-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--warn-text); font-size: 13px; }
-.dirty-dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
+.dirty-dot {
+  width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; flex-shrink: 0;
+  animation: pulseDot 1.8s ease-in-out infinite;
+}
 .dirty-hint { font-size: 12.5px; opacity: 0.9; }
 .dirty-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
@@ -153,14 +177,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .tree-toggle {
   width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center;
   border: none; background: transparent; color: var(--text-sec); cursor: pointer; font-size: 11px; flex-shrink: 0;
+  transition: transform 0.14s ease, color 0.14s ease;
 }
+.tree-toggle.is-expanded { transform: rotate(90deg); }
 .tree-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-count {
   flex: none; white-space: nowrap; color: var(--text-sec); font-size: 12px;
   font-weight: 400; letter-spacing: normal; text-transform: none; font-variant-numeric: tabular-nums;
 }
-.tree-row-actions { display: none; align-items: center; gap: 2px; }
-.tree-row:hover .tree-row-actions, .tree-row.active .tree-row-actions { display: inline-flex; }
+.tree-row-actions {
+  display: inline-flex; align-items: center; gap: 2px;
+  opacity: 0; pointer-events: none; transition: opacity 0.14s ease;
+}
+.tree-row:hover .tree-row-actions,
+.tree-row.active .tree-row-actions,
+.tree-row:focus-within .tree-row-actions { opacity: 1; pointer-events: auto; }
 .mini-btn {
   width: 22px; height: 22px; border: none; border-radius: 5px; background: transparent;
   color: var(--text-sec); cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; justify-content: center;
@@ -214,11 +245,17 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .modal-backdrop {
   position: fixed; inset: 0; background: rgba(15, 23, 42, 0.42);
   display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 1000;
+  opacity: 1; transition: opacity 0.14s ease;
 }
+.modal-backdrop.is-closing { opacity: 0; pointer-events: none; }
 .modal-dialog {
   width: 100%; max-width: 540px; max-height: 85vh; background: var(--surface);
   border-radius: 14px; box-shadow: var(--shadow); display: flex; flex-direction: column; overflow: hidden;
+  transform: none; opacity: 1;
+  transition: transform 0.15s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.14s ease;
+  animation: modalIn 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+.modal-backdrop.is-closing .modal-dialog { transform: translateY(8px) scale(0.98); opacity: 0; }
 .modal-header {
   padding: 16px 20px; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between;
@@ -291,8 +328,22 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .toast {
   padding: 11px 16px; border-radius: 9px; color: #fff; font-size: 13px; font-weight: 500;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.16); max-width: 380px; animation: fadeIn 0.2s ease;
+  transition: opacity 0.18s ease, transform 0.18s ease;
 }
+.toast.is-leaving { opacity: 0; transform: translateY(-6px); }
 .toast-success { background: #0f766e; }
 .toast-error { background: #dc2626; }
 .toast-info { background: #1e293b; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes btnSpin { to { transform: rotate(360deg); } }
+@keyframes syncSweep { 0% { transform: translateX(-100%); } 100% { transform: translateX(420%); } }
+@keyframes pulseDot { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.28); opacity: 0.55; } }
+@keyframes slideDownIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes modalIn { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .top-sync-bar, .top-sync-bar::after, .btn, .btn::before, .dirty-bar, .dirty-dot,
+  .tree-toggle, .tree-row-actions, .modal-backdrop, .modal-dialog, .toast {
+    animation: none !important;
+    transition: none !important;
+  }
+}

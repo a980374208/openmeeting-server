@@ -41,6 +41,40 @@
   const $ = (id) => document.getElementById(id);
   const toastMessages = new WeakMap();
   let loginError;
+  let syncBarDepth = 0;
+  let modalCloseTimer = null;
+  let activeViewTransition = null;
+  let lastRenderedViewKey = "";
+
+  function prefersReducedMotion() {
+    return typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function withViewTransition(fn) {
+    if (prefersReducedMotion() || typeof document.startViewTransition !== "function") {
+      fn();
+      return;
+    }
+    if (activeViewTransition && typeof activeViewTransition.skipTransition === "function") {
+      try { activeViewTransition.skipTransition(); } catch { /* ignore */ }
+    }
+    try {
+      const vt = document.startViewTransition(fn);
+      activeViewTransition = vt;
+      vt.finished.finally(() => {
+        if (activeViewTransition === vt) activeViewTransition = null;
+      });
+    } catch {
+      fn();
+    }
+  }
+
+  function setSyncBarActive(active) {
+    syncBarDepth = Math.max(0, syncBarDepth + (active ? 1 : -1));
+    const bar = $("topSyncBar");
+    if (bar) bar.classList.toggle("is-active", syncBarDepth > 0);
+  }
 
   class ConsoleError extends Error {
     constructor(source, values) {
@@ -84,6 +118,11 @@
     el.textContent = message();
     toastMessages.set(el, message);
     $("toastContainer").appendChild(el);
+    if (prefersReducedMotion()) {
+      setTimeout(() => el.remove(), 4200);
+      return;
+    }
+    setTimeout(() => el.classList.add("is-leaving"), 4000);
     setTimeout(() => el.remove(), 4200);
   }
 
@@ -180,14 +219,18 @@
   }
 
   function showLogin(error) {
-    $("appView").classList.add("hidden");
-    $("loginView").classList.remove("hidden");
+    withViewTransition(() => {
+      $("appView").classList.add("hidden");
+      $("loginView").classList.remove("hidden");
+    });
     setLoginError(error);
   }
 
   function showApp() {
-    $("loginView").classList.add("hidden");
-    $("appView").classList.remove("hidden");
+    withViewTransition(() => {
+      $("loginView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+    });
   }
 
   function logoutLocal(error) {
@@ -201,9 +244,11 @@
     state.syncing = false;
     state.saving = false;
     state.needsRefresh = false;
+    syncBarDepth = 0;
+    $("topSyncBar")?.classList.remove("is-active");
     $("appView").inert = false;
     sessionStorage.removeItem(TOKEN_KEY);
-    closeModal();
+    closeModal(true);
     showLogin(error);
   }
 
@@ -473,8 +518,8 @@
         row.style.paddingLeft = `${8 + depth * 18}px`;
 
         const toggleBtn = document.createElement(children.length ? "button" : "span");
-        toggleBtn.className = "tree-toggle";
-        toggleBtn.textContent = children.length ? (isCollapsed ? "▸" : "▾") : "•";
+        toggleBtn.className = "tree-toggle" + (children.length && !isCollapsed ? " is-expanded" : "");
+        toggleBtn.textContent = children.length ? "▸" : "•";
         if (children.length) {
           toggleBtn.setAttribute("aria-expanded", String(!isCollapsed));
           toggleBtn.setAttribute("aria-label", t(isCollapsed ? "展开 {name}" : "折叠 {name}", { name: d.name }));
@@ -564,18 +609,28 @@
   }
 
   function renderMainPanel() {
-    $("deptPanel").classList.add("hidden");
-    $("allUsersPanel").classList.add("hidden");
-    $("historyPanel").classList.add("hidden");
+    const applyPanelVisibility = () => {
+      $("deptPanel").classList.add("hidden");
+      $("allUsersPanel").classList.add("hidden");
+      $("historyPanel").classList.add("hidden");
 
-    if (state.viewMode === "history") {
-      $("historyPanel").classList.remove("hidden");
-    } else if (state.viewMode === "dept" && state.selectedDeptID && deptById(state.selectedDeptID)) {
-      $("deptPanel").classList.remove("hidden");
-      renderDeptHeading();
+      if (state.viewMode === "history") {
+        $("historyPanel").classList.remove("hidden");
+      } else if (state.viewMode === "dept" && state.selectedDeptID && deptById(state.selectedDeptID)) {
+        $("deptPanel").classList.remove("hidden");
+        renderDeptHeading();
+      } else {
+        state.viewMode = "users";
+        $("allUsersPanel").classList.remove("hidden");
+      }
+    };
+    const nextViewKey = `${state.viewMode}:${state.viewMode === "dept" ? state.selectedDeptID : ""}`;
+    if (lastRenderedViewKey && lastRenderedViewKey !== nextViewKey) {
+      lastRenderedViewKey = nextViewKey;
+      withViewTransition(applyPanelVisibility);
     } else {
-      state.viewMode = "users";
-      $("allUsersPanel").classList.remove("hidden");
+      lastRenderedViewKey = nextViewKey;
+      applyPanelVisibility();
     }
     refreshPanel();
   }
@@ -779,6 +834,7 @@
     $(panel.body).replaceChildren();
     $(panel.pager).classList.add("hidden");
     showPanelEmpty(panel.empty, false, t("正在加载…"));
+    setSyncBarActive(true);
     try {
       const data = await panel.load(request.signal);
       if (request.signal.aborted) return;
@@ -786,6 +842,8 @@
       panel.render(data);
     } catch (err) {
       if (!request.signal.aborted) showPanelEmpty(panel.empty, false, err.message || t("加载失败。请刷新重试。"));
+    } finally {
+      setSyncBarActive(false);
     }
   }
 
@@ -928,6 +986,8 @@
   // ---- Modals ----
 
   function openModal(title, bodyEl, footerButtons) {
+    clearTimeout(modalCloseTimer);
+    modalCloseTimer = null;
     $("modalTitle").textContent = title;
     const body = $("modalBody");
     body.innerHTML = "";
@@ -935,16 +995,29 @@
     const footer = $("modalFooter");
     footer.innerHTML = "";
     for (const btn of footerButtons) footer.appendChild(btn);
-    $("modalBackdrop").classList.remove("hidden");
+    const backdrop = $("modalBackdrop");
+    backdrop.classList.remove("is-closing");
+    backdrop.classList.remove("hidden");
   }
 
-  function closeModal() {
+  function closeModal(immediate = false) {
     if (state.saving) return;
     const backdrop = $("modalBackdrop");
     if (backdrop.classList.contains("hidden")) return;
-    backdrop.classList.add("hidden");
-    if ($("modalBody").querySelector(".org-settings")) $("btnOrgSettings").focus();
-    applyLanguage();
+    clearTimeout(modalCloseTimer);
+    const finishClose = () => {
+      modalCloseTimer = null;
+      backdrop.classList.add("hidden");
+      backdrop.classList.remove("is-closing");
+      if ($("modalBody").querySelector(".org-settings")) $("btnOrgSettings").focus();
+      applyLanguage();
+    };
+    if (immediate || prefersReducedMotion()) {
+      finishClose();
+      return;
+    }
+    backdrop.classList.add("is-closing");
+    modalCloseTimer = setTimeout(finishClose, 140);
   }
 
   function makeBtn(text, cls, onClick) {
@@ -1503,6 +1576,7 @@
     const applyBtn = makeBtn(t("确认应用并实时推送"), "btn-primary", async () => {
       state.saving = true;
       applyBtn.disabled = true;
+      applyBtn.classList.add("is-busy");
       applyBtn.textContent = t("正在应用...");
       try {
         const removalReasons = {};
@@ -1536,6 +1610,7 @@
         };
         const res = await api("POST", "/admin/org/commit", payload);
         state.saving = false;
+        applyBtn.classList.remove("is-busy");
         closeModal();
         toast(
           () => t(res.notified ? "组织架构已保存（版本 v{version}），已发出更新通知。" : "组织架构已保存（版本 v{version}），更新通知发送失败。", { version: res.treeVersion }),
@@ -1561,6 +1636,7 @@
       } catch (err) {
         state.saving = false;
         applyBtn.disabled = false;
+        applyBtn.classList.remove("is-busy");
         applyBtn.textContent = t("确认应用并实时推送");
         toast(() => err.message || t("应用失败"), "error");
       }
@@ -1605,16 +1681,19 @@
       fd.append("data", file);
       importBtn.disabled = true;
       state.saving = true;
+      importBtn.classList.add("is-busy");
       importBtn.textContent = t("导入中...");
       try {
         await api("POST", endpoint, fd, true);
         state.saving = false;
+        importBtn.classList.remove("is-busy");
         closeModal();
         toast("批量导入成功，并已向客户端推送组织架构更新。", "success");
         refreshAfterWrite();
       } catch (err) {
         state.saving = false;
         importBtn.disabled = false;
+        importBtn.classList.remove("is-busy");
         importBtn.textContent = t("开始导入并推送");
         errEl.textContent = err.message || t("导入失败");
         errEl.classList.remove("hidden");
@@ -1656,8 +1735,13 @@
 
   async function loadOverview() {
     const token = state.token;
-    const data = await api("GET", "/admin/org/overview");
-    if (token === state.token) hydrateOverview(data);
+    setSyncBarActive(true);
+    try {
+      const data = await api("GET", "/admin/org/overview");
+      if (token === state.token) hydrateOverview(data);
+    } finally {
+      setSyncBarActive(false);
+    }
   }
 
   async function reloadOverview() {
@@ -1694,6 +1778,7 @@
     }
     setLoginError();
     btn.disabled = true;
+    btn.classList.add("is-busy");
     btn.textContent = t("登录中...");
     try {
       const data = await api("POST", "/admin/login", { account, password });
@@ -1710,6 +1795,7 @@
       setLoginError(err.message ? err : new ConsoleError("登录失败"));
     } finally {
       btn.disabled = false;
+      btn.classList.remove("is-busy");
       btn.textContent = t("登录管理台");
     }
   });
@@ -1726,11 +1812,17 @@
   $("btnReload").addEventListener("click", async () => {
     const diff = computeDiff();
     if (diff.totalChanges > 0 && !confirm(t("存在未应用的本地修改，刷新将丢弃这些改动，确认继续？"))) return;
+    const btn = $("btnReload");
+    btn.disabled = true;
+    btn.classList.add("is-busy");
     try {
       await reloadOverview();
       toast("已同步最新服务端数据。");
     } catch (err) {
       toast(() => err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
     }
   });
 
