@@ -14,6 +14,7 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
+	"github.com/openimsdk/openmeeting-server/pkg/push"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
@@ -215,6 +216,20 @@ func (s *meetingServer) StartCall(ctx context.Context, req *callrpc.StartCallReq
 				meetingTitle = meta.Detail.Info.CreatorDefinedMeeting.Title
 			}
 		}
+		// A participant inviting another user cannot downgrade the stored room policy.
+		if !req.E2EERequired {
+			if s.meetingStorageHandler == nil {
+				return nil, errs.ErrArgs.WrapMsg("meeting encryption policy unavailable")
+			}
+			info, err := s.meetingStorageHandler.TakeWithError(ctx, meetingID)
+			if err != nil {
+				return nil, errs.WrapMsg(err, "read meeting encryption policy")
+			}
+			if info == nil || info.E2EERequired == nil {
+				return nil, errs.ErrArgs.WrapMsg("meeting encryption policy unavailable")
+			}
+			req.E2EERequired = *info.E2EERequired
+		}
 		s.grantInviteTicket(ctx, meetingID, calleeID)
 	}
 
@@ -256,6 +271,12 @@ func (s *meetingServer) StartCall(ctx context.Context, req *callrpc.StartCallReq
 	if s.eventHub != nil {
 		_ = s.eventHub.PublishEphemeralEvent(ctx, calleeID, events.TypeCallIncoming, sess)
 	}
+	s.dispatchCallWakeAsync(calleeID, push.WakePayload{
+		Type:        push.EventCallIncoming,
+		CallID:      sess.CallID,
+		ExpiresAtMs: sess.ExpiresAtMs,
+		TTLSeconds:  int(callRingingDuration.Seconds()),
+	})
 
 	// Schedule soft 45s timeout transition.
 	go s.watchCallTimeout(sess.CallID, sess.CallerUserID, sess.CalleeUserID, sess.Mode, callRingingDuration)
@@ -399,11 +420,20 @@ func (s *meetingServer) watchCallTimeout(callID, callerID, calleeID, mode string
 		_ = s.eventHub.PublishEphemeralEvent(ctx, callerID, events.TypeCallTimeout, sess)
 		_ = s.eventHub.PublishEphemeralEvent(ctx, calleeID, events.TypeCallTimeout, sess)
 	}
+	s.dispatchCallWakeAsync(calleeID, push.WakePayload{
+		Type:        push.EventCallTimeout,
+		CallID:      sess.CallID,
+		ExpiresAtMs: sess.ExpiresAtMs,
+		TTLSeconds:  15,
+	})
 }
 
 func (s *meetingServer) AcceptCall(ctx context.Context, req *callrpc.AcceptCallReq) (*callrpc.AcceptCallResp, error) {
 	callID := strings.TrimSpace(req.CallID)
-	calleeID := strings.TrimSpace(req.CalleeUserID)
+	calleeID, identityErr := resolveAuthenticatedUserID(ctx, req.CalleeUserID)
+	if identityErr != nil {
+		return nil, identityErr
+	}
 	if callID == "" || calleeID == "" {
 		return nil, errs.ErrArgs.WrapMsg("callID and calleeUserID are required")
 	}
@@ -442,7 +472,7 @@ func (s *meetingServer) AcceptCall(ctx context.Context, req *callrpc.AcceptCallR
 				DisableMicrophoneOnJoin:         false,
 			},
 		}
-		createResp, err := s.CreateImmediateMeeting(ctx, createReq)
+		createResp, err := s.createImmediateMeeting(ctx, createReq, &sess.E2EERequired)
 		if err != nil {
 			return nil, err
 		}
@@ -506,6 +536,12 @@ func (s *meetingServer) AcceptCall(ctx context.Context, req *callrpc.AcceptCallR
 		}
 		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CallerUserID, events.TypeCallAccepted, payload)
 	}
+	s.dispatchCallWakeAsync(sess.CalleeUserID, push.WakePayload{
+		Type:        push.EventCallEnded,
+		CallID:      sess.CallID,
+		ExpiresAtMs: sess.ExpiresAtMs,
+		TTLSeconds:  15,
+	})
 
 	return &callrpc.AcceptCallResp{
 		Session: *sess,
@@ -540,6 +576,12 @@ func (s *meetingServer) RejectCall(ctx context.Context, req *callrpc.RejectCallR
 	if s.eventHub != nil {
 		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CallerUserID, events.TypeCallRejected, sess)
 	}
+	s.dispatchCallWakeAsync(sess.CalleeUserID, push.WakePayload{
+		Type:        push.EventCallEnded,
+		CallID:      sess.CallID,
+		ExpiresAtMs: sess.ExpiresAtMs,
+		TTLSeconds:  15,
+	})
 	return &callrpc.RejectCallResp{CallID: callID, State: state}, nil
 }
 
@@ -571,6 +613,16 @@ func (s *meetingServer) CancelCall(ctx context.Context, req *callrpc.CancelCallR
 		}
 		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CalleeUserID, evtType, sess)
 	}
+	wakeType := push.EventCallCancelled
+	if targetState == callrpc.CallStateTimeout {
+		wakeType = push.EventCallTimeout
+	}
+	s.dispatchCallWakeAsync(sess.CalleeUserID, push.WakePayload{
+		Type:        wakeType,
+		CallID:      sess.CallID,
+		ExpiresAtMs: sess.ExpiresAtMs,
+		TTLSeconds:  15,
+	})
 	return &callrpc.CancelCallResp{CallID: callID, State: state}, nil
 }
 

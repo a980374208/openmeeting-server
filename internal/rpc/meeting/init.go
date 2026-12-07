@@ -6,11 +6,14 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/agentrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/callrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
+	appcfg "github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache/redis"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/controller"
+	"github.com/openimsdk/openmeeting-server/pkg/common/storage/database"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/database/mgo"
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
+	"github.com/openimsdk/openmeeting-server/pkg/push"
 	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	"github.com/openimsdk/openmeeting-server/pkg/rtc"
 	"github.com/openimsdk/openmeeting-server/pkg/rtc/livekit"
@@ -19,6 +22,7 @@ import (
 	"github.com/openimsdk/tools/db/mongoutil"
 	"github.com/openimsdk/tools/db/redisutil"
 	registry "github.com/openimsdk/tools/discovery"
+	"github.com/openimsdk/tools/log"
 	goredis "github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 )
@@ -32,6 +36,8 @@ type meetingServer struct {
 	contactRpc            contactrpc.ContactDirectoryServiceClient
 	rdb                   goredis.UniversalClient
 	eventHub              *events.Hub
+	pushTokenStore        database.PushTokenStore
+	pushDispatcher        *push.Dispatcher
 	agentLockMu           sync.Mutex
 	agentRoomLocks        map[string]*keyedMutexEntry
 	agentPendingClaims    map[string]pendingAgentClaim
@@ -60,6 +66,15 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 	if err != nil {
 		return err
 	}
+	pushTokenStore, err := mgo.NewPushTokenMongo(mgoCli.GetDB())
+	if err != nil {
+		return err
+	}
+	pushDispatcher, pErr := push.NewDispatcher(config.Rpc.Push, pushTokenStore)
+	if pErr != nil {
+		log.ZWarn(ctx, "push dispatcher init failed; degrading to disabled push", pErr)
+		pushDispatcher, _ = push.NewDispatcher(appcfg.PushConfig{}, pushTokenStore)
+	}
 	meetingCache := redis.NewMeeting(rdb, meetingDB, redis.GetDefaultOpt())
 	database := controller.NewMeeting(meetingDB, meetingCache, mgoCli.GetTx())
 	meetingRtc := livekit.NewLiveKit(&config.Rtc)
@@ -79,6 +94,8 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 		contactRpc:            contactClient,
 		rdb:                   rdb,
 		eventHub:              events.NewHub(rdb),
+		pushTokenStore:        pushTokenStore,
+		pushDispatcher:        pushDispatcher,
 		agentRoomLocks:        make(map[string]*keyedMutexEntry),
 		agentPendingClaims:    make(map[string]pendingAgentClaim),
 	}

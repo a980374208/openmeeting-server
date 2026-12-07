@@ -75,6 +75,7 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.E
 	mwApi := apiMw.New(userRpc, userToken)
 	u := NewUserApi(userRpc)
 	ct := NewContactApi(contactRpc)
+	callApi := NewCallApi(meetingRpc.CallClient)
 	loginLimiter := apiMw.NewIPRateLimiter(30, time.Minute)
 	userRouterGroup := r.Group("/user")
 	{
@@ -85,6 +86,8 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.E
 		userRouterGroup.POST("/logout", mwApi.CheckToken, u.UserLogout)
 		userRouterGroup.POST("/get_profile", mwApi.CheckToken, ct.GetUserProfile)
 		userRouterGroup.POST("/update_profile", mwApi.CheckToken, ct.UpdateUserProfile)
+		userRouterGroup.POST("/register_push_token", mwApi.CheckToken, callApi.RegisterPushToken)
+		userRouterGroup.POST("/unregister_push_token", mwApi.CheckToken, callApi.UnregisterPushToken)
 	}
 
 	dirRouterGroup := r.Group("/directory", mwApi.CheckToken)
@@ -105,13 +108,13 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.E
 		contactRouterGroup.POST("/list_requests", ct.ListContactRequests)
 	}
 
-	callApi := NewCallApi(meetingRpc.CallClient)
 	callRouterGroup := r.Group("/call", mwApi.CheckToken)
 	{
 		callRouterGroup.POST("/start", callApi.StartCall)
 		callRouterGroup.POST("/accept", callApi.AcceptCall)
 		callRouterGroup.POST("/reject", callApi.RejectCall)
 		callRouterGroup.POST("/cancel", callApi.CancelCall)
+		callRouterGroup.POST("/active", callApi.GetActiveIncomingCall)
 	}
 
 	wsGateway := apiWs.NewGateway(rdb, meetingRpc.CallClient)

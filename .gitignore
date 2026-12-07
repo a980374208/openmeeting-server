@@ -22,5 +22,12 @@ logs
 go.work
 
 .idea/
+.vscode/
+.hvigor/
 _output/
 components/
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*~

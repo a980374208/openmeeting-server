@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"strconv"
 	"strings"
 
 	"github.com/golang/protobuf/jsonpb"
@@ -16,6 +19,23 @@ import (
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
 )
+
+// The stored value belongs to the room. Older documents have no policy.
+func createdRoomPolicy(ctx context.Context) *bool {
+	md, _ := metadata.FromIncomingContext(ctx)
+	values := md.Get("cohavora-create-e2ee")
+	if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+		return nil
+	}
+	required := values[0] == "true"
+	return &required
+}
+
+func reportRoomPolicy(ctx context.Context, info *model.MeetingInfo) {
+	if info.E2EERequired != nil {
+		_ = grpc.SetHeader(ctx, metadata.Pairs("cohavora-room-e2ee", strconv.FormatBool(*info.E2EERequired)))
+	}
+}
 
 func extractMeetingLockSetting(dbInfo *model.MeetingInfo, metaData *pbmeeting.MeetingMetadata) bool {
 	if metaData != nil && metaData.Detail != nil && metaData.Detail.Setting != nil {
@@ -87,6 +107,7 @@ func (s *meetingServer) BookMeeting(ctx context.Context, req *pbmeeting.BookMeet
 	if err != nil {
 		return resp, errs.WrapMsg(err, "generate meeting data failed")
 	}
+	meetingDBInfo.E2EERequired = createdRoomPolicy(ctx)
 	metaData, err := s.generateMeetingMetaData(ctx, meetingDBInfo)
 	if err != nil {
 		return resp, errs.WrapMsg(err, "generate meeting meta data failed")
@@ -111,6 +132,13 @@ func (s *meetingServer) CreateImmediateMeeting(ctx context.Context, req *pbmeeti
 	}
 	req.CreatorUserID = creatorID
 
+	return s.createImmediateMeeting(ctx, req, createdRoomPolicy(ctx))
+}
+
+// Called after the public entry authenticated the creator, or after an accepted
+// direct call identified the creator from the stored call session.
+func (s *meetingServer) createImmediateMeeting(ctx context.Context, req *pbmeeting.CreateImmediateMeetingReq, required *bool) (*pbmeeting.CreateImmediateMeetingResp, error) {
+	resp := &pbmeeting.CreateImmediateMeetingResp{}
 	inMeeting, err := s.checkUserInMeeting(ctx, req.CreatorUserID)
 	if err != nil {
 		return resp, errs.WrapMsg(err, "create meeting failed")
@@ -129,6 +157,7 @@ func (s *meetingServer) CreateImmediateMeeting(ctx context.Context, req *pbmeeti
 		return resp, errs.WrapMsg(err, "generate meeting data failed")
 	}
 
+	meetingDBInfo.E2EERequired = required
 	metaData, err := s.generateMeetingMetaData4Create(ctx, req, meetingDBInfo)
 	if err != nil {
 		return resp, errs.WrapMsg(err, "generate meeting meta data failed")
@@ -153,6 +182,7 @@ func (s *meetingServer) CreateImmediateMeeting(ctx context.Context, req *pbmeeti
 		_ = s.eventHub.SetUserInMeeting(ctx, req.CreatorUserID, meetingDBInfo.MeetingID)
 	}
 
+	reportRoomPolicy(ctx, meetingDBInfo)
 	resp.Detail = metaData.Detail
 	resp.LiveKit = &pbmeeting.LiveKit{
 		Token: token,
@@ -181,6 +211,7 @@ func (s *meetingServer) JoinMeeting(ctx context.Context, req *pbmeeting.JoinMeet
 	if err != nil {
 		return resp, errs.WrapMsg(err, "get meeting data failed")
 	}
+	reportRoomPolicy(ctx, dbInfo)
 
 	inMeeting, err := s.checkUserInMeeting(ctx, req.UserID)
 	if err != nil {
@@ -302,6 +333,7 @@ func (s *meetingServer) GetMeetingToken(ctx context.Context, req *pbmeeting.GetM
 	if err != nil {
 		return resp, errs.WrapMsg(err, "get meeting data failed")
 	}
+	reportRoomPolicy(ctx, dbInfo)
 	if dbInfo.Status == constant.Completed && dbInfo.RepeatType == "" {
 		return resp, servererrs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
 	}
@@ -843,6 +875,11 @@ func (s *meetingServer) SetMeetingHostInfo(ctx context.Context, req *pbmeeting.S
 
 func (s *meetingServer) CleanPreviousMeetings(ctx context.Context, req *pbmeeting.CleanPreviousMeetingsReq) (*pbmeeting.CleanPreviousMeetingsResp, error) {
 	resp := &pbmeeting.CleanPreviousMeetingsResp{}
+
+	if req.UserID != "" && (req.ReasonCode == int32(pbmeeting.KickOffReason_Logout) ||
+		req.ReasonCode == int32(pbmeeting.KickOffReason_DuplicatedLogin)) {
+		s.clearUserPushTokens(ctx, req.UserID)
+	}
 
 	rooms, err := s.meetingRtc.GetAllRooms(ctx)
 	if err != nil {

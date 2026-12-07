@@ -18,6 +18,8 @@ const (
 	methodSetMeetingInvitees        = "/" + serviceName + "/SetMeetingInvitees"
 	methodGetMeetingInviteesBatch   = "/" + serviceName + "/GetMeetingInviteesBatch"
 	methodHandleLiveKitWebhookEvent = "/" + serviceName + "/HandleLiveKitWebhookEvent"
+	methodRegisterPushToken         = "/" + serviceName + "/RegisterPushToken"
+	methodUnregisterPushToken       = "/" + serviceName + "/UnregisterPushToken"
 )
 
 const (
@@ -142,6 +144,30 @@ type LiveKitWebhookEventResp struct {
 	Handled bool `json:"handled"`
 }
 
+type RegisterPushTokenReq struct {
+	UserID   string `json:"userID,omitempty"`
+	DeviceID string `json:"deviceID"`
+	Platform string `json:"platform"` // android | ios | ohos
+	Provider string `json:"provider"` // mipush | fcm | hms | oppo | vivo | honor | apns_voip | ohos_push | webhook
+	Token    string `json:"token"`
+	AppID    string `json:"appID,omitempty"`
+	Sandbox  bool   `json:"sandbox,omitempty"`
+}
+
+type RegisterPushTokenResp struct {
+	Registered bool `json:"registered"`
+}
+
+type UnregisterPushTokenReq struct {
+	UserID   string `json:"userID,omitempty"`
+	DeviceID string `json:"deviceID"`
+	Provider string `json:"provider,omitempty"`
+}
+
+type UnregisterPushTokenResp struct {
+	Unregistered bool `json:"unregistered"`
+}
+
 type CallSignalingServiceServer interface {
 	StartCall(ctx context.Context, req *StartCallReq) (*StartCallResp, error)
 	AcceptCall(ctx context.Context, req *AcceptCallReq) (*AcceptCallResp, error)
@@ -151,6 +177,8 @@ type CallSignalingServiceServer interface {
 	SetMeetingInvitees(ctx context.Context, req *SetMeetingInviteesReq) (*SetMeetingInviteesResp, error)
 	GetMeetingInviteesBatch(ctx context.Context, req *GetMeetingInviteesBatchReq) (*GetMeetingInviteesBatchResp, error)
 	HandleLiveKitWebhookEvent(ctx context.Context, req *LiveKitWebhookEventReq) (*LiveKitWebhookEventResp, error)
+	RegisterPushToken(ctx context.Context, req *RegisterPushTokenReq) (*RegisterPushTokenResp, error)
+	UnregisterPushToken(ctx context.Context, req *UnregisterPushTokenReq) (*UnregisterPushTokenResp, error)
 }
 
 type CallSignalingServiceClient interface {
@@ -162,6 +190,8 @@ type CallSignalingServiceClient interface {
 	SetMeetingInvitees(ctx context.Context, req *SetMeetingInviteesReq, opts ...grpc.CallOption) (*SetMeetingInviteesResp, error)
 	GetMeetingInviteesBatch(ctx context.Context, req *GetMeetingInviteesBatchReq, opts ...grpc.CallOption) (*GetMeetingInviteesBatchResp, error)
 	HandleLiveKitWebhookEvent(ctx context.Context, req *LiveKitWebhookEventReq, opts ...grpc.CallOption) (*LiveKitWebhookEventResp, error)
+	RegisterPushToken(ctx context.Context, req *RegisterPushTokenReq, opts ...grpc.CallOption) (*RegisterPushTokenResp, error)
+	UnregisterPushToken(ctx context.Context, req *UnregisterPushTokenReq, opts ...grpc.CallOption) (*UnregisterPushTokenResp, error)
 }
 
 type clientImpl struct {
@@ -246,6 +276,12 @@ func (c *clientImpl) GetMeetingInviteesBatch(ctx context.Context, req *GetMeetin
 func (c *clientImpl) HandleLiveKitWebhookEvent(ctx context.Context, req *LiveKitWebhookEventReq, opts ...grpc.CallOption) (*LiveKitWebhookEventResp, error) {
 	return invokeJSON[LiveKitWebhookEventReq, LiveKitWebhookEventResp](ctx, c.cc, methodHandleLiveKitWebhookEvent, req, opts...)
 }
+func (c *clientImpl) RegisterPushToken(ctx context.Context, req *RegisterPushTokenReq, opts ...grpc.CallOption) (*RegisterPushTokenResp, error) {
+	return invokeJSON[RegisterPushTokenReq, RegisterPushTokenResp](ctx, c.cc, methodRegisterPushToken, req, opts...)
+}
+func (c *clientImpl) UnregisterPushToken(ctx context.Context, req *UnregisterPushTokenReq, opts ...grpc.CallOption) (*UnregisterPushTokenResp, error) {
+	return invokeJSON[UnregisterPushTokenReq, UnregisterPushTokenResp](ctx, c.cc, methodUnregisterPushToken, req, opts...)
+}
 
 func RegisterCallSignalingServiceServer(s grpc.ServiceRegistrar, srv CallSignalingServiceServer) {
 	s.RegisterService(&serviceDesc, srv)
@@ -263,6 +299,8 @@ var serviceDesc = grpc.ServiceDesc{
 		{MethodName: "SetMeetingInvitees", Handler: makeHandler(methodSetMeetingInvitees, CallSignalingServiceServer.SetMeetingInvitees)},
 		{MethodName: "GetMeetingInviteesBatch", Handler: makeHandler(methodGetMeetingInviteesBatch, CallSignalingServiceServer.GetMeetingInviteesBatch)},
 		{MethodName: "HandleLiveKitWebhookEvent", Handler: makeHandler(methodHandleLiveKitWebhookEvent, CallSignalingServiceServer.HandleLiveKitWebhookEvent)},
+		{MethodName: "RegisterPushToken", Handler: makeHandler(methodRegisterPushToken, CallSignalingServiceServer.RegisterPushToken)},
+		{MethodName: "UnregisterPushToken", Handler: makeHandler(methodUnregisterPushToken, CallSignalingServiceServer.UnregisterPushToken)},
 	},
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "openmeeting/meeting/call_signaling.proto",

@@ -89,6 +89,48 @@ type Meeting struct {
 		Ports      []int  `mapstructure:"ports"`
 	} `mapstructure:"rpc"`
 	Prometheus Prometheus `mapstructure:"prometheus"`
+	Push       PushConfig `mapstructure:"push"`
+}
+
+type MiPushConfig struct {
+	Enable      bool   `mapstructure:"enable"`
+	AppSecret   string `mapstructure:"appSecret"`
+	PackageName string `mapstructure:"packageName"`
+	Endpoint    string `mapstructure:"endpoint"`
+	ChannelID   string `mapstructure:"channelID"`
+}
+
+type FCMConfig struct {
+	Enable             bool   `mapstructure:"enable"`
+	ProjectID          string `mapstructure:"projectID"`
+	ServiceAccountFile string `mapstructure:"serviceAccountFile"`
+	ServiceAccountJSON string `mapstructure:"serviceAccountJSON"`
+	TokenURI           string `mapstructure:"tokenURI"`
+	EndpointBase       string `mapstructure:"endpointBase"`
+}
+
+type WebhookPushConfig struct {
+	Enable bool   `mapstructure:"enable"`
+	URL    string `mapstructure:"url"`
+	Secret string `mapstructure:"secret"`
+}
+
+type ReservedPushConfig struct {
+	Enable bool `mapstructure:"enable"`
+}
+
+type PushConfig struct {
+	Enable     bool               `mapstructure:"enable"`
+	TimeoutSec int                `mapstructure:"timeoutSec"`
+	MiPush     MiPushConfig       `mapstructure:"mipush"`
+	FCM        FCMConfig          `mapstructure:"fcm"`
+	Webhook    WebhookPushConfig  `mapstructure:"webhook"`
+	HMS        ReservedPushConfig `mapstructure:"hms"`
+	OPPO       ReservedPushConfig `mapstructure:"oppo"`
+	Vivo       ReservedPushConfig `mapstructure:"vivo"`
+	Honor      ReservedPushConfig `mapstructure:"honor"`
+	APNsVoIP   ReservedPushConfig `mapstructure:"apnsVoip"`
+	OHOSPush   ReservedPushConfig `mapstructure:"ohosPush"`
 }
 
 type RTC struct {

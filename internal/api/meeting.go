@@ -2,7 +2,10 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"io"
 	"net/http"
 	"strings"
@@ -26,6 +29,35 @@ func NewMeetingApi(client rpcclient.Meeting) MeetingApi {
 	return MeetingApi(client)
 }
 
+// Creation accepts an explicit creator policy. Join and token responses only expose the stored policy.
+func roomPolicyContext(c *gin.Context) (context.Context, bool) {
+	value := c.GetHeader("X-Meeting-E2EE-Required")
+	if value == "" {
+		return c, true
+	}
+	if value != "true" && value != "false" {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid meeting encryption policy"))
+		return c, false
+	}
+	const policyKey = "cohavora-create-e2ee"
+	inherited, _ := c.Value(constant.RpcCustomHeader).([]string)
+	keys := append(append([]string(nil), inherited...), policyKey)
+	ctx := context.WithValue(c, constant.RpcCustomHeader, keys)
+	return context.WithValue(ctx, policyKey, []string{value}), true
+}
+func respondWithRoomPolicy(c *gin.Context, resp any, md metadata.MD) {
+	data, err := protoMessageToMap(resp)
+	if err != nil {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid meeting response"))
+		return
+	}
+	values := md.Get("cohavora-room-e2ee")
+	if len(values) == 1 && (values[0] == "true" || values[0] == "false") {
+		data["e2eeRequired"] = values[0] == "true"
+	}
+	apiresp.GinSuccess(c, data)
+}
+
 func (m *MeetingApi) BookMeeting(c *gin.Context) {
 	rawBody, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -47,7 +79,11 @@ func (m *MeetingApi) BookMeeting(c *gin.Context) {
 	if op := opUserID(c); op != "" && req.CreatorUserID == "" {
 		req.CreatorUserID = op
 	}
-	resp, err := m.Client.BookMeeting(c, &req)
+	ctx, ok := roomPolicyContext(c)
+	if !ok {
+		return
+	}
+	resp, err := m.Client.BookMeeting(ctx, &req)
 	if err != nil {
 		apiresp.GinError(c, err)
 		return
@@ -86,15 +122,54 @@ func (m *MeetingApi) BookMeeting(c *gin.Context) {
 }
 
 func (m *MeetingApi) CreateImmediateMeeting(c *gin.Context) {
-	a2r.Call(meeting.MeetingServiceClient.CreateImmediateMeeting, m.Client, c)
+	req, err := a2r.ParseRequest[meeting.CreateImmediateMeetingReq](c)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	ctx, ok := roomPolicyContext(c)
+	if !ok {
+		return
+	}
+	var md metadata.MD
+	resp, err := m.Client.CreateImmediateMeeting(ctx, req, grpc.Header(&md))
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	respondWithRoomPolicy(c, resp, md)
 }
 
 func (m *MeetingApi) JoinMeeting(c *gin.Context) {
-	a2r.Call(meeting.MeetingServiceClient.JoinMeeting, m.Client, c)
+	req, err := a2r.ParseRequest[meeting.JoinMeetingReq](c)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	ctx := c
+	var md metadata.MD
+	resp, err := m.Client.JoinMeeting(ctx, req, grpc.Header(&md))
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	respondWithRoomPolicy(c, resp, md)
 }
 
 func (m *MeetingApi) GetMeetingToken(c *gin.Context) {
-	a2r.Call(meeting.MeetingServiceClient.GetMeetingToken, m.Client, c)
+	req, err := a2r.ParseRequest[meeting.GetMeetingTokenReq](c)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	ctx := c
+	var md metadata.MD
+	resp, err := m.Client.GetMeetingToken(ctx, req, grpc.Header(&md))
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	respondWithRoomPolicy(c, resp, md)
 }
 
 func (m *MeetingApi) LeaveMeeting(c *gin.Context) {

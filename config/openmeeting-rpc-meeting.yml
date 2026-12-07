@@ -14,6 +14,42 @@ prometheus:
   # Prometheus listening ports, must be consistent with the number of rpc.ports
   ports: [ 21101 ]
 
+# Optional out-of-band mobile push wakeup configuration (Option A: direct multi-channel).
+# Disabled by default; existing deployments remain unchanged until credentials are supplied.
+# push:
+#   enable: false
+#   timeoutSec: 5
+#   mipush:
+#     enable: false
+#     appSecret: ""
+#     packageName: "com.cohavora.android"
+#     endpoint: "https://api.xmpush.xiaomi.com/v3/message/regid"
+#     channelID: "cohavora_incoming_calls"
+#   fcm:
+#     enable: false
+#     projectID: ""
+#     serviceAccountFile: ""
+#     serviceAccountJSON: ""
+#     tokenURI: "https://oauth2.googleapis.com/token"
+#     endpointBase: "https://fcm.googleapis.com"
+#   webhook:
+#     enable: false
+#     url: ""
+#     secret: ""
+#   # Reserved vendor push providers for future expansion
+#   hms:
+#     enable: false
+#   oppo:
+#     enable: false
+#   vivo:
+#     enable: false
+#   honor:
+#     enable: false
+#   apnsVoip:
+#     enable: false
+#   ohosPush:
+#     enable: false
+
 
 
 
