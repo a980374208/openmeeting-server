@@ -16,6 +16,8 @@ package controller
 
 import (
 	"context"
+	"time"
+
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/tools/db/tx"
 	"github.com/openimsdk/tools/errs"
@@ -34,6 +36,7 @@ type User interface {
 
 	// StoreToken cache in storage
 	StoreToken(ctx context.Context, userID, userToken string) error
+	StoreTokenWithTTL(ctx context.Context, userID, userToken string, ttl time.Duration) error
 
 	// GetToken get cache from storage
 	GetToken(ctx context.Context, userID string) (string, error)
@@ -50,6 +53,8 @@ type User interface {
 	UpsertByAccount(ctx context.Context, user *model.User) error
 	SearchByPrefix(ctx context.Context, keyword string, deptID string, restrictUserIDs []string, offset, limit int64) ([]*model.User, int64, error)
 	ListAll(ctx context.Context, keyword string, offset, limit int64) ([]*model.User, int64, error)
+	IncrementAuthEpoch(ctx context.Context, userID string, account string) (int64, error)
+	UpdateStatusAndBumpEpoch(ctx context.Context, userID string, account string, status int32) (int64, error)
 }
 
 type UserStorageManager struct {
@@ -113,6 +118,10 @@ func (u *UserStorageManager) StoreToken(ctx context.Context, userID, userToken s
 	return u.cache.CacheUserToken(ctx, userID, userToken)
 }
 
+func (u *UserStorageManager) StoreTokenWithTTL(ctx context.Context, userID, userToken string, ttl time.Duration) error {
+	return u.cache.CacheUserTokenWithTTL(ctx, userID, userToken, ttl)
+}
+
 func (u *UserStorageManager) GetToken(ctx context.Context, userID string) (string, error) {
 	token, err := u.cache.GetUserToken(ctx, userID)
 	if err != nil {
@@ -125,7 +134,14 @@ func (u *UserStorageManager) ClearUserToken(ctx context.Context, userID string) 
 	return u.cache.ClearUserToken(ctx, userID)
 }
 
+type userIDGenerator interface {
+	NextUserID(ctx context.Context) (string, error)
+}
+
 func (u *UserStorageManager) GenerateUserID(ctx context.Context) (string, error) {
+	if gen, ok := u.db.(userIDGenerator); ok && u.db != nil {
+		return gen.NextUserID(ctx)
+	}
 	return u.cache.GenerateUserID(ctx)
 }
 
@@ -169,4 +185,30 @@ func (u *UserStorageManager) SearchByPrefix(ctx context.Context, keyword string,
 
 func (u *UserStorageManager) ListAll(ctx context.Context, keyword string, offset, limit int64) ([]*model.User, int64, error) {
 	return u.db.ListAll(ctx, keyword, offset, limit)
+}
+
+func (u *UserStorageManager) IncrementAuthEpoch(ctx context.Context, userID string, account string) (int64, error) {
+	epoch, err := u.db.IncrementAuthEpoch(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	delCache := u.cache.DelUsersInfo(userID)
+	if account != "" {
+		delCache = delCache.DelUsersByAccount(account)
+	}
+	_ = delCache.ExecDel(ctx)
+	return epoch, nil
+}
+
+func (u *UserStorageManager) UpdateStatusAndBumpEpoch(ctx context.Context, userID string, account string, status int32) (int64, error) {
+	epoch, err := u.db.UpdateStatusAndBumpEpoch(ctx, userID, status)
+	if err != nil {
+		return 0, err
+	}
+	delCache := u.cache.DelUsersInfo(userID)
+	if account != "" {
+		delCache = delCache.DelUsersByAccount(account)
+	}
+	_ = delCache.ExecDel(ctx)
+	return epoch, nil
 }

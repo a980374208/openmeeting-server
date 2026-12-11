@@ -157,3 +157,5 @@ require (
 	golang.org/x/crypto v0.23.0
 	gopkg.in/ini.v1 v1.67.0 // indirect
 )
+
+replace github.com/openimsdk/protocol => github.com/a980374208/co-ser-protocol v0.0.72-0.20261210103122-d61dc7e645c6

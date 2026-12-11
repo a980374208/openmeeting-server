@@ -78,20 +78,27 @@ func (m *metaCacheRedis) ExecDel(ctx context.Context, distinct ...bool) error {
 	if len(distinct) > 0 && distinct[0] {
 		m.keys = datautil.Distinct(m.keys)
 	}
+	var firstErr error
 	if len(m.keys) > 0 {
 
 		for _, key := range m.keys {
+			var keyErr error
 			for i := 0; i < m.maxRetryTimes; i++ {
 				if err := m.rcClient.TagAsDeleted(key); err != nil {
+					keyErr = err
 					log.ZError(ctx, "delete cache failed", err, "key", key)
 					time.Sleep(m.retryInterval)
 					continue
 				}
+				keyErr = nil
 				break
+			}
+			if keyErr != nil && firstErr == nil {
+				firstErr = keyErr
 			}
 		}
 	}
-	return nil
+	return errs.Wrap(firstErr)
 }
 
 func (m *metaCacheRedis) DelKey(ctx context.Context, key string) error {

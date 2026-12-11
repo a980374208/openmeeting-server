@@ -20,7 +20,7 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/xlsx"
 	"github.com/openimsdk/openmeeting-server/pkg/common/xlsx/definition"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
-	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
+	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/openmeeting/admin"
 	"github.com/openimsdk/tools/a2r"
@@ -37,12 +37,11 @@ const (
 )
 
 type ApiAdmin struct {
-	client             rpcclient.User
+	sessionClient      sessionrpc.SessionAuthServiceClient
 	userStorageHandler controller.User
 	contactDB          database.Contact
 	rdb                goredis.UniversalClient
 	eventHub           *events.Hub
-	config             *Config
 	tokenVerify        *token.Token
 	founders           map[string]struct{}
 	orgMu              sync.RWMutex
@@ -72,13 +71,11 @@ func NewAdminApi(
 	contactDB database.Contact,
 	rdb goredis.UniversalClient,
 	eventHub *events.Hub,
-	client rpcclient.User,
 	t *token.Token,
 	configuredFounders []string,
 	journal orgWriteJournal,
 ) *ApiAdmin {
 	return &ApiAdmin{
-		client:             client,
 		orgJournal:         journal,
 		userStorageHandler: userStorage,
 		contactDB:          contactDB,
@@ -128,11 +125,11 @@ func (a *ApiAdmin) verifyAdminTokenStored(ctx context.Context, userID, tok strin
 	return stored == tok
 }
 
-func (a *ApiAdmin) clearAdminToken(ctx context.Context, userID string) {
+func (a *ApiAdmin) clearAdminToken(ctx context.Context, userID string) error {
 	if a.rdb == nil || userID == "" {
-		return
+		return nil
 	}
-	_ = a.rdb.Del(ctx, adminTokenRedisKey(userID)).Err()
+	return a.rdb.Del(ctx, adminTokenRedisKey(userID)).Err()
 }
 
 // RequireFounder authenticates the admin JWT and enforces server-host founder allowlist.
@@ -158,14 +155,15 @@ func (a *ApiAdmin) RequireFounder(c *gin.Context) {
 		})
 		return
 	}
-	userID, err := a.tokenVerify.GetToken(rawTok)
-	if err != nil || strings.TrimSpace(userID) == "" {
+	claims, err := a.tokenVerify.ParseAccessToken(rawTok)
+	if err != nil || claims == nil || claims.UserID == "" {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 			"errCode": errs.TokenInvalidError,
 			"errMsg":  "invalid or expired admin token",
 		})
 		return
 	}
+	userID := claims.UserID
 	if !a.verifyAdminTokenStored(c, userID, rawTok) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 			"errCode": errs.TokenInvalidError,
@@ -181,7 +179,7 @@ func (a *ApiAdmin) RequireFounder(c *gin.Context) {
 		})
 		return
 	}
-	if !a.isFounderUser(users[0]) {
+	if users[0].Status == model.UserStatusDisabled || claims.AuthEpoch != users[0].AuthEpoch || !a.isFounderUser(users[0]) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 			"errCode": errs.NoPermissionError,
 			"errMsg":  "only server-designated organization founders can perform this action",
@@ -204,23 +202,11 @@ func (a *ApiAdmin) AdminLogin(c *gin.Context) {
 		return
 	}
 	user, err := a.userStorageHandler.GetByAccount(c, strings.TrimSpace(req.Account))
-	if err != nil {
-		apiresp.GinError(c, errs.WrapMsg(err, "login failed, not found account, please check"))
-		return
-	}
-	if !a.isFounderUser(user) {
-		apiresp.GinError(c, errs.ErrNoPermission.WrapMsg("only server-designated organization founders can log in to the organization console"))
-		return
-	}
-	if user.Status == model.UserStatusDisabled {
-		apiresp.GinError(c, errs.ErrNoPermission.WrapMsg("account is disabled"))
-		return
-	}
-	if !securetools.CheckPassword(req.Password, user.Password, user.SaltValue) {
+	if err != nil || user == nil || !securetools.CheckPassword(req.Password, user.Password, user.SaltValue) || !a.isFounderUser(user) || user.Status == model.UserStatusDisabled {
 		apiresp.GinError(c, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account"))
 		return
 	}
-	adminToken, err := a.tokenVerify.CreateToken(user.UserID)
+	adminToken, _, err := a.tokenVerify.CreateAccessToken(token.AccessClaims{UserID: user.UserID, AuthEpoch: user.AuthEpoch, TokenType: "admin"}, a.tokenVerify.Expires)
 	if err != nil {
 		apiresp.GinError(c, errs.WrapMsg(err, "create token failed, please check"))
 		return
@@ -239,7 +225,10 @@ func (a *ApiAdmin) AdminLogin(c *gin.Context) {
 
 func (a *ApiAdmin) AdminLogout(c *gin.Context) {
 	userID := strings.TrimSpace(c.GetString(constant.OpUserID))
-	a.clearAdminToken(c, userID)
+	if err := a.clearAdminToken(c, userID); err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
 	apiresp.GinSuccess(c, gin.H{"ok": true})
 }
 
@@ -296,12 +285,14 @@ func (a *ApiAdmin) ImportUserByXlsx(c *gin.Context) {
 		return
 	}
 
+	defer formFile.Close()
 	file, err := excelize.OpenReader(formFile)
 	if err != nil {
 		apiresp.GinError(c, errs.WrapMsg(err, "open failed"))
 		return
 	}
 
+	defer file.Close()
 	// read sheet
 	rows, err := file.GetRows("Sheet1")
 	if err != nil {
@@ -356,9 +347,12 @@ func (a *ApiAdmin) importUsersWithOrg(c *gin.Context, users []definition.User) e
 				return errs.WrapMsg(err, "generate user id failed")
 			}
 		}
-		var passwd, salt string
+		var passwd string
 		if strings.TrimSpace(user.Password) != "" {
-			passwd, salt = securetools.HashPassword(user.Password)
+			passwd, err = securetools.HashPassword(user.Password)
+			if err != nil {
+				return errs.ErrArgs.WrapMsg("password hashing failed (maximum 72 bytes)")
+			}
 		}
 		var deptIDs []string
 		var deptNames []string
@@ -393,7 +387,7 @@ func (a *ApiAdmin) importUsersWithOrg(c *gin.Context, users []definition.User) e
 			Nickname:       strings.TrimSpace(user.Nickname),
 			Account:        account,
 			Password:       passwd,
-			SaltValue:      salt,
+			SaltValue:      "",
 			EmployeeNo:     empNo,
 			Email:          strings.TrimSpace(user.Email),
 			Phone:          strings.TrimSpace(user.Phone),
@@ -402,6 +396,9 @@ func (a *ApiAdmin) importUsersWithOrg(c *gin.Context, users []definition.User) e
 			AvatarURL:      strings.TrimSpace(user.AvatarURL),
 			PrimaryDeptIDs: deptIDs,
 			Status:         model.UserStatusActive,
+		}
+		if existing != nil {
+			dbUser.Status = existing.Status
 		}
 		dbUser.SearchTokens = model.BuildSearchTokens(dbUser, deptNames...)
 		if err := a.userStorageHandler.UpsertByAccount(c, dbUser); err != nil {
@@ -489,8 +486,8 @@ func (a *ApiAdmin) RegisterUser(c *gin.Context) {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("account is required"))
 		return
 	}
-	if len(strings.TrimSpace(req.Password)) < 6 {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg("password must be at least 6 characters"))
+	if len(strings.TrimSpace(req.Password)) < 6 || len(req.Password) > 72 {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("password must contain 6-72 bytes"))
 		return
 	}
 	if existing, err := a.userStorageHandler.GetByAccount(c, account); err == nil && existing != nil {
@@ -502,13 +499,17 @@ func (a *ApiAdmin) RegisterUser(c *gin.Context) {
 		apiresp.GinError(c, errs.WrapMsg(err, "generate user id failed"))
 		return
 	}
-	passwd, salt := securetools.HashPassword(req.Password)
+	passwd, err := securetools.HashPassword(req.Password)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
 	dbUser := &model.User{
 		UserID:    userID,
 		Nickname:  strings.TrimSpace(req.Nickname),
 		Account:   account,
 		Password:  passwd,
-		SaltValue: salt,
+		SaltValue: "",
 		Status:    model.UserStatusActive,
 	}
 	dbUser.SearchTokens = model.BuildSearchTokens(dbUser)
@@ -521,4 +522,108 @@ func (a *ApiAdmin) RegisterUser(c *gin.Context) {
 		return
 	}
 	apiresp.GinSuccess(c, nil)
+}
+
+func (a *ApiAdmin) SetUserStatus(c *gin.Context) {
+	var req struct {
+		UserID string `json:"userID"`
+		Status int32  `json:"status"`
+		Reason string `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		return
+	}
+	uid := strings.TrimSpace(req.UserID)
+	if uid == "" || (req.Status != model.UserStatusActive && req.Status != model.UserStatusDisabled) {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("valid userID and status (0 or 1) are required"))
+		return
+	}
+	if a.sessionClient != nil {
+		resp, err := a.sessionClient.SetUserAccountStatus(c, &sessionrpc.SetUserAccountStatusReq{
+			UserID: uid,
+			Status: req.Status,
+			Reason: strings.TrimSpace(req.Reason),
+		})
+		if err != nil {
+			apiresp.GinError(c, err)
+			return
+		}
+		apiresp.GinSuccess(c, resp)
+		return
+	}
+	if a.userStorageHandler == nil {
+		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("user storage unavailable"))
+		return
+	}
+	users, err := a.userStorageHandler.FindWithError(c, []string{uid})
+	if err != nil || len(users) == 0 || users[0] == nil {
+		apiresp.GinError(c, servererrs.ErrUserAccountNotFoundErr.WrapMsg("user not found"))
+		return
+	}
+	if _, err := a.userStorageHandler.UpdateStatusAndBumpEpoch(c, uid, users[0].Account, req.Status); err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	if req.Status == model.UserStatusDisabled {
+		_ = a.userStorageHandler.ClearUserToken(c, uid)
+		if a.eventHub != nil {
+			_ = a.eventHub.PublishSessionKickedTargets(c, uid, model.RevokeReasonAccountDisabled, "", nil)
+		}
+	}
+	apiresp.GinSuccess(c, gin.H{"updated": true})
+}
+
+func (a *ApiAdmin) ForceLogoutUser(c *gin.Context) {
+	var req struct {
+		UserID    string `json:"userID"`
+		Reason    string `json:"reason"`
+		BumpEpoch *bool  `json:"bumpEpoch,omitempty"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		return
+	}
+	uid := strings.TrimSpace(req.UserID)
+	if uid == "" {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("userID is required"))
+		return
+	}
+	if err := a.clearAdminToken(c, uid); err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	bump := true
+	if req.BumpEpoch != nil {
+		bump = *req.BumpEpoch
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = model.RevokeReasonAdminKick
+	}
+	if a.sessionClient != nil {
+		resp, err := a.sessionClient.RevokeAllUserSessions(c, &sessionrpc.RevokeAllUserSessionsReq{
+			UserID:    uid,
+			Reason:    reason,
+			BumpEpoch: bump,
+		})
+		if err != nil {
+			apiresp.GinError(c, err)
+			return
+		}
+		apiresp.GinSuccess(c, resp)
+		return
+	}
+	if a.userStorageHandler != nil {
+		if bump {
+			if users, err := a.userStorageHandler.FindByUserIDs(c, []string{uid}); err == nil && len(users) > 0 && users[0] != nil {
+				_, _ = a.userStorageHandler.IncrementAuthEpoch(c, uid, users[0].Account)
+			}
+		}
+		_ = a.userStorageHandler.ClearUserToken(c, uid)
+	}
+	if a.eventHub != nil {
+		_ = a.eventHub.PublishSessionKickedTargets(c, uid, reason, "", nil)
+	}
+	apiresp.GinSuccess(c, gin.H{"kicked": true})
 }

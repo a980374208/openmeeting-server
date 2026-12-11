@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
 	apiWs "github.com/openimsdk/openmeeting-server/internal/api/ws"
@@ -23,13 +22,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// Keep "" in whitelist so generic openim GinParseToken stays bypassed;
-// every protected route explicitly enforces mwApi.CheckToken, while /user/login,
-// /user/register, and /webhook/livekit handle their own authentication.
-var whitelist = []string{
-	"",
-}
-
 func ensureSyntheticOperationID(c *gin.Context) {
 	path := c.Request.URL.Path
 	if path == "/webhook/livekit" || path == "/ws/events" {
@@ -45,20 +37,18 @@ func ensureSyntheticOperationID(c *gin.Context) {
 	c.Next()
 }
 
-func secretKey(secret string) jwt.Keyfunc {
-	return func(token *jwt.Token) (any, error) {
-		return []byte(secret), nil
-	}
-}
-
-func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.Engine, *apiWs.Gateway) {
+func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config, extraMiddleware ...gin.HandlerFunc) (*gin.Engine, *apiWs.Gateway, func()) {
 	disCov.AddOption(mw.GrpcClient(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(fmt.Sprintf(`{"LoadBalancingPolicy": "%s"}`, "round_robin")))
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), mw.CorsHandler(), ensureSyntheticOperationID, mw.GinParseOperationID(), mw.GinParseToken(secretKey(config.API.Secret), whitelist))
+	_ = r.SetTrustedProxies(config.API.TrustedProxies)
+	middlewares := []gin.HandlerFunc{gin.Recovery(), mw.CorsHandler(), ensureSyntheticOperationID, mw.GinParseOperationID()}
+	middlewares = append(middlewares, extraMiddleware...)
+	r.Use(middlewares...)
 	// init rpc client here
 	userRpc := user.NewMeetingUserClient(disCov, config.Share.RpcRegisterName.User)
+	sessionRpc := user.NewSessionAuthClient(disCov, config.Share.RpcRegisterName.User)
 	contactRpc := user.NewContactDirectoryClient(disCov, config.Share.RpcRegisterName.User)
 	meetingRpc := rpcclient.NewMeeting(disCov, config.Share.RpcRegisterName.Meeting)
 
@@ -71,16 +61,25 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.E
 		}
 	}
 
-	userToken := token.New(config.API.Expire, config.API.Secret)
-	mwApi := apiMw.New(userRpc, userToken)
-	u := NewUserApi(userRpc)
+	tokCfg := config.API.EffectiveToken()
+	userToken := token.NewWithOptions(token.TokenOptions{
+		Secret:          tokCfg.Secret,
+		PreviousSecrets: tokCfg.PreviousSecrets,
+		Expires:         time.Duration(tokCfg.AccessExpireSeconds) * time.Second,
+	})
+	mwApi := apiMw.NewWithSession(userRpc, sessionRpc, userToken, rdb, tokCfg)
+	refreshLimiter := apiMw.NewDualBucketLimiter(rdb, "refresh", 10, 600, time.Minute)
+	u := NewUserApiWithSession(userRpc, sessionRpc, refreshLimiter)
 	ct := NewContactApi(contactRpc)
 	callApi := NewCallApi(meetingRpc.CallClient)
-	loginLimiter := apiMw.NewIPRateLimiter(30, time.Minute)
+	loginLimiter := apiMw.NewIPRateLimiter(120, time.Minute)
 	userRouterGroup := r.Group("/user")
 	{
 		// Public passwordless /user/register is disabled; account creation goes through /admin/user/register.
 		userRouterGroup.POST("/login", loginLimiter.Middleware(), u.UserLogin)
+		userRouterGroup.POST("/refresh_token", u.RefreshToken)
+		userRouterGroup.POST("/sessions", mwApi.CheckToken, u.ListUserSessions)
+		userRouterGroup.POST("/revoke_session", mwApi.CheckToken, u.RevokeSession)
 		userRouterGroup.POST("/get_users_info", mwApi.CheckToken, u.GetUsersPublicInfo)
 		userRouterGroup.POST("/update_user_password", mwApi.CheckToken, u.UpdateUserPassword)
 		userRouterGroup.POST("/logout", mwApi.CheckToken, u.UserLogout)
@@ -117,7 +116,7 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.E
 		callRouterGroup.POST("/active", callApi.GetActiveIncomingCall)
 	}
 
-	wsGateway := apiWs.NewGateway(rdb, meetingRpc.CallClient)
+	wsGateway := apiWs.NewGatewayWithSession(rdb, meetingRpc.CallClient, sessionRpc, tokCfg)
 	r.GET("/ws/events", mwApi.CheckTokenWS, wsGateway.HandleEvents)
 
 	lkWebhook := NewLiveKitWebhookApi(config.Rtc.ApiKey, config.Rtc.ApiSecret, meetingRpc.CallClient)
@@ -145,5 +144,10 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.E
 		meetingRouterGroup.POST("/remove_participants", mwApi.CheckToken, m.RemoveMeetingParticipants)
 		meetingRouterGroup.POST("/set_meeting_host_info", mwApi.CheckToken, m.SetMeetingHostInfo)
 	}
-	return r, wsGateway
+	cleanup := func() {
+		if rdb != nil {
+			_ = rdb.Close()
+		}
+	}
+	return r, wsGateway, cleanup
 }

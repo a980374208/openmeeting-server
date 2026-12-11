@@ -61,11 +61,22 @@ docker ps
 
 #### 3. Set external IP
 ```bash
-Modify the `url` in `config/live.yml` to `ws://external_IP:17880` or a domain name.
+Set `url` in `config/livekit.yml` to the public signaling gateway (for example, `wss://meeting.example.com` with TLS termination).
 Modify the `node_ip` in `components/livekit/config/livekit.yml` rtc tag to `external_IP`.
 ```
 
-#### 4. Initialization
+The meeting RPC process owns the signaling gateway (`signalListen`, port 17880 by default). Compose binds raw LiveKit HTTP/RoomService to host loopback port 17883. Keep raw signaling inaccessible on all client-facing interfaces and do not proxy it on alternate paths or ports. Keep LiveKit media TCP/UDP ports available. Use the same LiveKit signing key for OpenMeeting and SFU refreshes, and persistent shared Redis with no eviction of admission keys. Enable the gateway on every public signaling route before resuming traffic. Existing tickets without a generation need a new OpenMeeting token. Admission state expires after 30 days. Use Docker Engine 28+ or enforce the same isolation with container-network firewall rules. Verify the raw port is unreachable from a client network after deploying.
+
+
+#### 4. Configure Private JWT Signing Secrets
+Default placeholder secrets in `config/openmeeting-api.yml`, `config/openmeeting-rpc-user.yml`, and `config/openmeeting-admin-api.yml` are intentionally left empty (`""`). Before starting locally or deploying, generate and inject private signing secrets of **at least 32 bytes** (for example via `openssl rand -hex 32`); otherwise services will fail startup validation:
+
+- `config/openmeeting-api.yml` (`token.secret` or `secret`) and `config/openmeeting-rpc-user.yml` (`token.secret`): must share the **same** signing secret (and `previousSecrets` when rotating keys) so user Access Tokens issued by the RPC service validate at the API gateway.
+- `config/openmeeting-admin-api.yml` (`secret`): configures the admin console signing secret; use a separate private secret distinct from user tokens.
+
+Do not commit production secrets to version control.
+
+#### 5. Initialization
 Before the first compilation, execute on Linux/Mac platforms:
 ```bash
 bash bootstrap.sh
@@ -75,7 +86,7 @@ On Windows execute:
 bootstrap.bat
 ```
 
-#### 5. compile and run
+#### 6. compile and run
 ```bash
 mage && mage start
 ```

@@ -89,6 +89,8 @@ func NewContactMongo(db *mongo.Database) (database.Contact, error) {
 	if _, err := requestColl.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "request_id", Value: 1}}, Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "to_user_id", Value: 1}, {Key: "status", Value: 1}, {Key: "created_at", Value: -1}}},
+		{Keys: bson.D{{Key: "to_user_id", Value: 1}, {Key: "created_at", Value: -1}}},
+		{Keys: bson.D{{Key: "from_user_id", Value: 1}, {Key: "created_at", Value: -1}}},
 		{Keys: bson.D{{Key: "from_user_id", Value: 1}, {Key: "to_user_id", Value: 1}, {Key: "status", Value: 1}}},
 	}); err != nil {
 		return nil, errs.Wrap(err)
@@ -314,6 +316,21 @@ func (c *ContactMgo) ListUserDepartments(ctx context.Context, userID string) ([]
 		return nil, errs.Wrap(err)
 	}
 	return members, nil
+}
+
+func (c *ContactMgo) ListUsersDepartments(ctx context.Context, userIDs []string) (map[string][]*model.UserDepartmentMember, error) {
+	out := make(map[string][]*model.UserDepartmentMember, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	members, err := mongoutil.Find[*model.UserDepartmentMember](ctx, c.memberColl, bson.M{"user_id": bson.M{"$in": userIDs}})
+	if err != nil {
+		return nil, errs.Wrap(err)
+	}
+	for _, m := range members {
+		out[m.UserID] = append(out[m.UserID], m)
+	}
+	return out, nil
 }
 
 func (c *ContactMgo) ListAllDepartmentMembers(ctx context.Context) ([]*model.UserDepartmentMember, error) {
@@ -655,21 +672,6 @@ func (c *ContactMgo) ListAllEmployeeRecords(ctx context.Context) ([]*model.OrgEm
 		return nil, errs.Wrap(err)
 	}
 	return recs, nil
-}
-
-func (c *ContactMgo) AreInSameOrgDirectory(ctx context.Context, userA, userB string) (bool, error) {
-	cntA, err := c.memberColl.CountDocuments(ctx, bson.M{"user_id": userA}, options.Count().SetLimit(1))
-	if err != nil {
-		return false, errs.Wrap(err)
-	}
-	if cntA == 0 {
-		return false, nil
-	}
-	cntB, err := c.memberColl.CountDocuments(ctx, bson.M{"user_id": userB}, options.Count().SetLimit(1))
-	if err != nil {
-		return false, errs.Wrap(err)
-	}
-	return cntB > 0, nil
 }
 
 func (c *ContactMgo) ListRelations(ctx context.Context, ownerUserID string, updatedAfterMs int64) ([]*model.ContactRelation, error) {

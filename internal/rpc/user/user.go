@@ -17,6 +17,9 @@ package user
 import (
 	"context"
 	"errors"
+	"strings"
+	"time"
+
 	"github.com/openimsdk/openmeeting-server/pkg/common"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
@@ -33,21 +36,21 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
 	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
+	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	sysConstant "github.com/openimsdk/protocol/constant"
-	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/db/mongoutil"
 	"github.com/openimsdk/tools/db/redisutil"
 	registry "github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
-	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/utils/datautil"
 	"google.golang.org/grpc"
-	"strings"
+	"google.golang.org/grpc/metadata"
 )
 
 type userServer struct {
 	userStorageHandler controller.User
+	sessionStore       controller.Session
 	contactDB          database.Contact
 	eventHub           *events.Hub
 	RegisterCenter     registry.SvcDiscoveryRegistry
@@ -65,6 +68,9 @@ type Config struct {
 }
 
 func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegistry, server *grpc.Server) error {
+	if err := config.Rpc.EffectiveToken().ValidateSigningSecrets(); err != nil {
+		return err
+	}
 	mgoCli, err := mongoutil.NewMongoDB(ctx, config.Mongo.Build())
 	if err != nil {
 		return err
@@ -78,18 +84,30 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 	if err != nil {
 		return err
 	}
+	sessionDB, err := mgo.NewSessionMongo(mgoCli.GetDB())
+	if err != nil {
+		return err
+	}
 	contactDB, err := mgo.NewContactMongo(mgoCli.GetDB())
 	if err != nil {
 		return err
 	}
+	effTok := config.Rpc.EffectiveToken()
 	userCache := redis.NewUser(rdb, userDB, redis.GetDefaultOpt())
 	database := controller.NewUser(userDB, userCache, mgoCli.GetTx())
-	tokenVerify := token.New(config.Rpc.Token.Expires, config.Rpc.Token.Secret)
+	sessionCache := redis.NewSession(rdb, effTok.Secret, effTok.PreviousSecrets...)
+	sessionStore := controller.NewSession(sessionDB, sessionCache)
+	tokenVerify := token.NewWithOptions(token.TokenOptions{
+		Secret:          effTok.Secret,
+		PreviousSecrets: effTok.PreviousSecrets,
+		Expires:         time.Duration(effTok.AccessExpireSeconds) * time.Second,
+	})
 	// init rpc client here
 	meetingRpc := rpcclient.NewMeeting(client, config.Share.RpcRegisterName.Meeting)
 
 	u := &userServer{
 		userStorageHandler: database,
+		sessionStore:       sessionStore,
 		contactDB:          contactDB,
 		eventHub:           events.NewHub(rdb),
 		RegisterCenter:     client,
@@ -99,6 +117,7 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 	}
 	pbuser.RegisterUserServer(server, u)
 	contactrpc.RegisterContactDirectoryServiceServer(server, u)
+	sessionrpc.RegisterSessionAuthServiceServer(server, u)
 	return nil
 }
 
@@ -149,53 +168,18 @@ func (s *userServer) UserRegister(ctx context.Context, req *pbuser.UserRegisterR
 }
 
 func (s *userServer) UserLogin(ctx context.Context, req *pbuser.UserLoginReq) (*pbuser.UserLoginResp, error) {
-	resp := &pbuser.UserLoginResp{}
-	user, err := s.userStorageHandler.GetByAccount(ctx, req.Account)
+	loginResp, err := s.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
+		Account:  req.Account,
+		Password: req.Password,
+	})
 	if err != nil {
-		return resp, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account")
+		return &pbuser.UserLoginResp{}, err
 	}
-	if user.Status == model.UserStatusDisabled {
-		return resp, errs.ErrNoPermission.WrapMsg("account is disabled")
-	}
-	if !securetools.CheckPassword(req.Password, user.Password, user.SaltValue) {
-		return resp, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account")
-	}
-	if securetools.IsLegacyHash(user.Password) {
-		newHash, newSalt := securetools.HashPassword(req.Password)
-		if uErr := s.userStorageHandler.UpdateProfile(ctx, user.UserID, user.Account, map[string]any{
-			"password":   newHash,
-			"salt_value": newSalt,
-		}); uErr != nil {
-			log.ZWarn(ctx, "silent legacy password upgrade failed", uErr, "userID", user.UserID)
-		}
-	}
-	userToken, err := s.tokenVerify.CreateToken(user.UserID)
-	if err != nil {
-		return resp, err
-	}
-	if err := s.userStorageHandler.StoreToken(ctx, user.UserID, userToken); err != nil {
-		return resp, err
-	}
-	// Immediately notify any previous lobby WebSocket connection of single-device kick.
-	if s.eventHub != nil {
-		_ = s.eventHub.PublishSessionKicked(ctx, user.UserID, "duplicated_login", userToken)
-	}
-	resp.UserID = user.UserID
-	resp.Token = userToken
-	resp.Nickname = user.Nickname
-	cleanMsg := &pbmeeting.CleanPreviousMeetingsReq{
-		UserID:     user.UserID,
-		Reason:     constant.KickOffDuplicatedLogin,
-		ReasonCode: int32(pbmeeting.KickOffReason_DuplicatedLogin),
-	}
-
-	if _, err := s.meetingRpc.Client.CleanPreviousMeetings(ctx, cleanMsg); err != nil {
-		if err != nil {
-			return nil, errs.WrapMsg(err, "clean meeting failed")
-		}
-	}
-
-	return resp, nil
+	return &pbuser.UserLoginResp{
+		UserID:   loginResp.UserID,
+		Token:    loginResp.Token,
+		Nickname: loginResp.Nickname,
+	}, nil
 }
 
 func (s *userServer) GetUserToken(ctx context.Context, req *pbuser.GetUserTokenReq) (*pbuser.GetUserTokenResp, error) {
@@ -244,28 +228,68 @@ func (s *userServer) UpdateUserPassword(ctx context.Context, req *pbuser.UpdateU
 	if req == nil {
 		return resp, errs.ErrArgs.WrapMsg("request is nil")
 	}
-	targetUserID, err := resolveAuthenticatedUser(ctx, req.UserID)
+	md, _ := metadata.FromIncomingContext(ctx)
+	verifyValues := md.Get("cohavora-verify-current-password")
+	currValues := md.Get("cohavora-current-password-bin")
+	if len(currValues) == 0 {
+		currValues = md.Get("cohavora-current-password")
+	}
+	mustVerifyCurrent := len(verifyValues) > 0 && verifyValues[0] == "true"
+	hasCurrent := len(currValues) > 0
+	var currentPassword string
+	if hasCurrent {
+		currentPassword = currValues[0]
+	}
+	return resp, s.changePassword(ctx, req.UserID, req.Password, currentPassword, mustVerifyCurrent || hasCurrent)
+}
+
+func (s *userServer) ChangePassword(ctx context.Context, req *sessionrpc.ChangePasswordReq) (*sessionrpc.ChangePasswordResp, error) {
+	if req == nil {
+		return nil, errs.ErrArgs.WrapMsg("request is nil")
+	}
+	return &sessionrpc.ChangePasswordResp{}, s.changePassword(ctx, req.UserID, req.Password, req.CurrentPassword, true)
+}
+
+func (s *userServer) changePassword(ctx context.Context, userID, password, currentPassword string, verifyCurrent bool) error {
+	targetUserID, err := resolveAuthenticatedUser(ctx, userID)
 	if err != nil {
-		return resp, err
+		return err
 	}
 	if targetUserID == "" {
-		return resp, errs.ErrArgs.WrapMsg("userID is required")
+		return errs.ErrArgs.WrapMsg("userID is required")
 	}
-	if len(strings.TrimSpace(req.Password)) < 6 {
-		return resp, errs.ErrArgs.WrapMsg("password must be at least 6 characters")
+	trimmedNew := strings.TrimSpace(password)
+	if len(trimmedNew) < 6 || len(password) > 72 {
+		return errs.ErrArgs.WrapMsg("password must contain 6-72 bytes")
+	}
+	if verifyCurrent && currentPassword == "" {
+		return errs.ErrArgs.WrapMsg("currentPassword is required")
 	}
 	users, err := s.userStorageHandler.FindWithError(ctx, []string{targetUserID})
 	if err != nil || len(users) == 0 || users[0] == nil {
-		return resp, servererrs.ErrUserAccountNotFoundErr.WrapMsg("not found user")
+		return servererrs.ErrUserAccountNotFoundErr.WrapMsg("not found user")
 	}
-	newHash, newSalt := securetools.HashPassword(req.Password)
+	if verifyCurrent {
+		if !securetools.CheckPassword(currentPassword, users[0].Password, users[0].SaltValue) {
+			return servererrs.ErrUserPasswordError.WrapMsg("wrong password")
+		}
+		if password == currentPassword {
+			return errs.ErrArgs.WrapMsg("new password must differ from current password")
+		}
+	}
+	newHash, err := securetools.HashPassword(password)
+	if err != nil {
+		return err
+	}
 	if err := s.userStorageHandler.UpdateProfile(ctx, targetUserID, users[0].Account, map[string]any{
 		"password":   newHash,
-		"salt_value": newSalt,
+		"salt_value": "",
 	}); err != nil {
-		return resp, err
+		return err
 	}
-	return resp, nil
+	// Policy 3A: revoke all sessions across every device (including the caller) on password change.
+	s.revokeAllUserSessionsAndNotify(ctx, targetUserID, users[0].Account, model.RevokeReasonPasswordChanged, true)
+	return nil
 }
 
 func (s *userServer) ClearUserToken(ctx context.Context, req *pbuser.ClearUserTokenReq) (*pbuser.ClearUserTokenResp, error) {
@@ -279,52 +303,21 @@ func (s *userServer) ClearUserToken(ctx context.Context, req *pbuser.ClearUserTo
 }
 
 func (s *userServer) UserLogout(ctx context.Context, req *pbuser.LogoutReq) (*pbuser.LogoutResp, error) {
-	resp := &pbuser.LogoutResp{}
-	targetUserID, err := resolveAuthenticatedUser(ctx, req.UserID)
-	if err != nil {
-		return resp, err
+	if _, err := s.LogoutSession(ctx, &sessionrpc.LogoutSessionReq{
+		UserID:    req.UserID,
+		SessionID: extractMetadataValue(ctx, MetaSessionID),
+	}); err != nil {
+		return &pbuser.LogoutResp{}, err
 	}
-	if targetUserID == "" {
-		return resp, errs.ErrArgs.WrapMsg("userID is required")
-	}
-
-	if err := s.userStorageHandler.ClearUserToken(ctx, targetUserID); err != nil {
-		return resp, errs.WrapMsg(err, "clear token failed")
-	}
-	if s.eventHub != nil {
-		_ = s.eventHub.PublishSessionKicked(ctx, targetUserID, "logout", "")
-	}
-
-	// clean previous meeting
-	cleanMsg := &pbmeeting.CleanPreviousMeetingsReq{
-		UserID:     targetUserID,
-		Reason:     constant.KickOffLogout,
-		ReasonCode: int32(pbmeeting.KickOffReason_Logout),
-	}
-	if _, err := s.meetingRpc.Client.CleanPreviousMeetings(ctx, cleanMsg); err != nil {
-		return nil, errs.WrapMsg(err, "clean meeting failed")
-	}
-
-	return resp, nil
+	return &pbuser.LogoutResp{}, nil
 }
 
 func (s *userServer) ParseToken(ctx context.Context, req *pbuser.ParseTokenReq) (*pbuser.ParseTokenResp, error) {
-	resp := &pbuser.ParseTokenResp{}
-	userID, err := s.tokenVerify.GetToken(req.Token)
-	if err != nil {
-		return resp, err
-	}
-	userToken, err := s.userStorageHandler.GetToken(ctx, userID)
+	validated, err := s.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: req.Token})
 	if err != nil {
 		return nil, err
 	}
-	if userToken == constant.KickOffMeetingMsg {
-		return nil, servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting, please login again")
-	}
-	if req.Token != userToken {
-		return nil, servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting for login duplicated, please login again")
-	}
 	return &pbuser.ParseTokenResp{
-		UserID: userID,
+		UserID: validated.UserID,
 	}, nil
 }

@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
@@ -129,5 +131,70 @@ func TestFCMProvider_TokenExchangeCachingMinimalPayloadAndUnregistered(t *testin
 	}
 	if oauthCalls.Load() != 1 {
 		t.Fatalf("expected OAuth2 token cached (1 call), got %d", oauthCalls.Load())
+	}
+}
+
+func TestFCMProvider_SingleflightOAuthAndUnauthorizedRetry(t *testing.T) {
+	var oauthSeq atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/v4/token":
+			time.Sleep(15 * time.Millisecond)
+			n := oauthSeq.Add(1)
+			tok := "tok_initial"
+			if n > 1 {
+				tok = "tok_refreshed"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"` + tok + `","expires_in":3600,"token_type":"Bearer"}`))
+		case "/v1/projects/cohavora-test-proj/messages:send":
+			if r.Header.Get("Authorization") == "Bearer tok_initial" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"code":401,"status":"UNAUTHENTICATED"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"name":"projects/cohavora-test-proj/messages/retry-ok"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	provider, err := NewFCMProvider(config.FCMConfig{
+		Enable:             true,
+		ServiceAccountJSON: generateTestServiceAccountJSON(t, srv.URL+"/oauth2/v4/token"),
+		EndpointBase:       srv.URL,
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("NewFCMProvider: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, gErr := provider.getAccessToken(context.Background()); gErr != nil {
+				t.Errorf("concurrent getAccessToken failed: %v", gErr)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := oauthSeq.Load(); got != 1 {
+		t.Fatalf("expected 1 singleflight OAuth call under concurrency, got %d", got)
+	}
+
+	res := provider.Send(context.Background(), &model.PushDeviceToken{
+		UserID:   "10004",
+		DeviceID: "dev_1",
+		Platform: PlatformAndroid,
+		Provider: ProviderFCM,
+		Token:    "fcm_reg_token_retry",
+	}, WakePayload{Type: EventCallIncoming, CallID: "call_retry"})
+	if !res.Delivered || res.Err != nil {
+		t.Fatalf("expected 401 retry to refresh token and succeed, got %+v", res)
+	}
+	if got := oauthSeq.Load(); got != 2 {
+		t.Fatalf("expected 2nd OAuth token exchange after 401, got %d", got)
 	}
 }

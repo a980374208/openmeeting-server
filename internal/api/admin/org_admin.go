@@ -518,9 +518,7 @@ func (a *ApiAdmin) applyOrgChanges(c *gin.Context, compact bool) {
 		return
 	}
 	var req applyOrgSnapshotReq
-	if compact {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
-	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid org snapshot payload: "+err.Error()))
 		return
@@ -549,15 +547,14 @@ func (a *ApiAdmin) applyOrgChanges(c *gin.Context, compact bool) {
 		apiresp.GinError(c, err)
 		return
 	}
-	if compact {
-		if req.ExpectedVersion == nil {
-			apiresp.GinError(c, errs.ErrArgs.WrapMsg("expectedVersion is required"))
-			return
-		}
+	if req.ExpectedVersion != nil {
 		if *req.ExpectedVersion != prevVersion {
 			c.JSON(http.StatusConflict, gin.H{"errCode": http.StatusConflict, "errMsg": "组织架构已被其他操作更新，请刷新后重试。"})
 			return
 		}
+	} else if compact {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("expectedVersion is required"))
+		return
 	}
 
 	newVersion := max(prevVersion+1, time.Now().UnixMilli())

@@ -26,12 +26,19 @@ type PresenceRecord struct {
 	UpdatedAtMs  int64  `json:"updatedAtMs"`
 }
 
-func presenceConnKey(userID string) string {
-	return "om:presence:conn:" + userID
+func presenceConnsKey(userID string) string {
+	return "om:presence:conns:" + userID
 }
 
 func presenceMeetingKey(userID string) string {
 	return "om:presence:meeting:" + userID
+}
+
+type connPresenceEntry struct {
+	GatewayID   string `json:"gatewayId,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	ManualState string `json:"manualState"`
+	UpdatedMs   int64  `json:"updatedMs"`
 }
 
 // SynthesizePresence computes effective presence strictly following the priority:
@@ -58,7 +65,69 @@ func SynthesizePresence(userID string, connAlive bool, manualState string, meeti
 	return rec
 }
 
+// SynthesizePresenceFromConns aggregates all active connections for a user.
+// Any live connection in "online" state overrides "away" connections; only when
+// all live connections are "away" does presence become "away".
+func SynthesizePresenceFromConns(userID string, rawEntries map[string]string, meetingID string, nowMs int64) PresenceRecord {
+	maxStaleMs := int64((PresenceConnTTL + 10*time.Second) / time.Millisecond)
+	alive := false
+	effectiveManual := PresenceAway
+	for _, raw := range rawEntries {
+		var entry connPresenceEntry
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			continue
+		}
+		if nowMs > 0 && entry.UpdatedMs > 0 && nowMs-entry.UpdatedMs > maxStaleMs {
+			continue
+		}
+		alive = true
+		if !strings.EqualFold(strings.TrimSpace(entry.ManualState), PresenceAway) {
+			effectiveManual = PresenceOnline
+		}
+	}
+	if !alive {
+		effectiveManual = ""
+	}
+	return SynthesizePresence(userID, alive, effectiveManual, meetingID, nowMs)
+}
+
+// OnlineSessionIDsFromConns returns the set of session IDs backed by non-stale WebSocket connections.
+func OnlineSessionIDsFromConns(rawEntries map[string]string, nowMs int64) map[string]struct{} {
+	maxStaleMs := int64((PresenceConnTTL + 10*time.Second) / time.Millisecond)
+	out := make(map[string]struct{})
+	for _, raw := range rawEntries {
+		var entry connPresenceEntry
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			continue
+		}
+		if nowMs > 0 && entry.UpdatedMs > 0 && nowMs-entry.UpdatedMs > maxStaleMs {
+			continue
+		}
+		if entry.SessionID != "" {
+			out[entry.SessionID] = struct{}{}
+		}
+	}
+	return out
+}
+
+// GetOnlineSessionIDs fetches currently live WebSocket session IDs for userID from Redis.
+func (h *Hub) GetOnlineSessionIDs(ctx context.Context, userID string) (map[string]struct{}, error) {
+	if h == nil || h.rdb == nil || userID == "" {
+		return nil, nil
+	}
+	rawEntries, err := h.rdb.HGetAll(ctx, presenceConnsKey(userID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	return OnlineSessionIDsFromConns(rawEntries, time.Now().UnixMilli()), nil
+}
+
 func (h *Hub) SetConnectionOnline(ctx context.Context, userID, connID, gatewayID, manualState string) (PresenceRecord, error) {
+	return h.SetConnectionOnlineWithSession(ctx, userID, connID, gatewayID, "", manualState)
+}
+
+// SetConnectionOnlineWithSession marks a WebSocket connection online while binding its auth sessionID.
+func (h *Hub) SetConnectionOnlineWithSession(ctx context.Context, userID, connID, gatewayID, sessionID, manualState string) (PresenceRecord, error) {
 	now := time.Now().UnixMilli()
 	if manualState != PresenceAway {
 		manualState = PresenceOnline
@@ -66,14 +135,15 @@ func (h *Hub) SetConnectionOnline(ctx context.Context, userID, connID, gatewayID
 	if h == nil || h.rdb == nil {
 		return SynthesizePresence(userID, true, manualState, "", now), nil
 	}
-	key := presenceConnKey(userID)
-	pipe := h.rdb.Pipeline()
-	pipe.HSet(ctx, key, map[string]any{
-		"conn_id":      connID,
-		"gateway_id":   gatewayID,
-		"manual_state": manualState,
-		"updated_ms":   now,
+	raw, _ := json.Marshal(connPresenceEntry{
+		GatewayID:   gatewayID,
+		SessionID:   strings.TrimSpace(sessionID),
+		ManualState: manualState,
+		UpdatedMs:   now,
 	})
+	key := presenceConnsKey(userID)
+	pipe := h.rdb.Pipeline()
+	pipe.HSet(ctx, key, connID, string(raw))
 	pipe.Expire(ctx, key, PresenceConnTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return PresenceRecord{}, err
@@ -87,6 +157,11 @@ func (h *Hub) SetConnectionOnline(ctx context.Context, userID, connID, gatewayID
 }
 
 func (h *Hub) RefreshConnection(ctx context.Context, userID, connID, manualState string) (PresenceRecord, bool, error) {
+	return h.RefreshConnectionWithSession(ctx, userID, connID, "", manualState)
+}
+
+// RefreshConnectionWithSession renews the WebSocket connection presence entry and preserves/updates its sessionID.
+func (h *Hub) RefreshConnectionWithSession(ctx context.Context, userID, connID, sessionID, manualState string) (PresenceRecord, bool, error) {
 	now := time.Now().UnixMilli()
 	if manualState != PresenceAway {
 		manualState = PresenceOnline
@@ -94,22 +169,33 @@ func (h *Hub) RefreshConnection(ctx context.Context, userID, connID, manualState
 	if h == nil || h.rdb == nil {
 		return SynthesizePresence(userID, true, manualState, "", now), false, nil
 	}
-	key := presenceConnKey(userID)
-	prev, err := h.rdb.HGetAll(ctx, key).Result()
-	if err != nil {
+	key := presenceConnsKey(userID)
+	prevRaw, err := h.rdb.HGet(ctx, key, connID).Result()
+	if err != nil && err != goredis.Nil {
 		return PresenceRecord{}, false, err
 	}
-	if prev["conn_id"] != "" && prev["conn_id"] != connID {
-		return PresenceRecord{}, false, nil
+	var prev connPresenceEntry
+	changed := err == goredis.Nil
+	if !changed {
+		if uErr := json.Unmarshal([]byte(prevRaw), &prev); uErr != nil || prev.ManualState != manualState {
+			changed = true
+		}
 	}
-	changed := prev["manual_state"] != manualState || prev["conn_id"] == ""
-	pipe := h.rdb.Pipeline()
-	pipe.HSet(ctx, key, map[string]any{
-		"conn_id":      connID,
-		"manual_state": manualState,
-		"updated_ms":   now,
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = prev.SessionID
+	}
+	nextRaw, _ := json.Marshal(connPresenceEntry{
+		GatewayID:   prev.GatewayID,
+		SessionID:   sid,
+		ManualState: manualState,
+		UpdatedMs:   now,
 	})
+	pipe := h.rdb.Pipeline()
+	pipe.HSet(ctx, key, connID, string(nextRaw))
 	pipe.Expire(ctx, key, PresenceConnTTL)
+	// Renew long-meeting presence TTL so meetings exceeding 4h stay in_meeting.
+	pipe.Expire(ctx, presenceMeetingKey(userID), PresenceMeetingTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return PresenceRecord{}, false, err
 	}
@@ -123,18 +209,11 @@ func (h *Hub) RefreshConnection(ctx context.Context, userID, connID, manualState
 	return rec, changed, nil
 }
 
-var clearConnScript = goredis.NewScript(`
-if redis.call("HGET", KEYS[1], "conn_id") == ARGV[1] then
-    return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
 func (h *Hub) ClearConnection(ctx context.Context, userID, connID string) error {
-	if h == nil || h.rdb == nil || userID == "" {
+	if h == nil || h.rdb == nil || userID == "" || connID == "" {
 		return nil
 	}
-	deleted, err := clearConnScript.Run(ctx, h.rdb, []string{presenceConnKey(userID)}, connID).Int()
+	deleted, err := h.rdb.HDel(ctx, presenceConnsKey(userID), connID).Result()
 	if err != nil {
 		return err
 	}
@@ -233,7 +312,7 @@ func (h *Hub) GetPresenceBatch(ctx context.Context, userIDs []string) (map[strin
 		if _, dup := connCmds[id]; dup {
 			continue
 		}
-		connCmds[id] = pipe.HGetAll(ctx, presenceConnKey(id))
+		connCmds[id] = pipe.HGetAll(ctx, presenceConnsKey(id))
 		meetCmds[id] = pipe.Get(ctx, presenceMeetingKey(id))
 	}
 	_, _ = pipe.Exec(ctx)
@@ -243,8 +322,7 @@ func (h *Hub) GetPresenceBatch(ctx context.Context, userIDs []string) (map[strin
 		if mErr == goredis.Nil {
 			mID = ""
 		}
-		alive := len(cMap) > 0 && cMap["conn_id"] != ""
-		out[id] = SynthesizePresence(id, alive, cMap["manual_state"], mID, now)
+		out[id] = SynthesizePresenceFromConns(id, cMap, mID, now)
 	}
 	return out, nil
 }

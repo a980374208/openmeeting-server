@@ -5,19 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/openimsdk/openmeeting-server/pkg/common/xlsx/definition"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/openimsdk/openmeeting-server/pkg/common/securetools"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/database"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
-	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	"github.com/openimsdk/tools/errs"
 )
 
@@ -56,6 +57,10 @@ func (s *stubUserController) GetByAccount(_ context.Context, account string) (*m
 	return nil, errs.ErrRecordNotFound.WrapMsg("not found")
 }
 func (s *stubUserController) StoreToken(_ context.Context, userID, tok string) error {
+	s.storedUserToken[userID] = tok
+	return nil
+}
+func (s *stubUserController) StoreTokenWithTTL(_ context.Context, userID, tok string, _ time.Duration) error {
 	s.storedUserToken[userID] = tok
 	return nil
 }
@@ -119,6 +124,23 @@ func (s *stubUserController) ListAll(_ context.Context, _ string, offset, limit 
 	}
 	return out[offset:min(offset+limit, total)], total, nil
 }
+func (s *stubUserController) IncrementAuthEpoch(_ context.Context, userID string, _ string) (int64, error) {
+	u, ok := s.users[userID]
+	if !ok {
+		return 0, errs.ErrRecordNotFound
+	}
+	u.AuthEpoch++
+	return u.AuthEpoch, nil
+}
+func (s *stubUserController) UpdateStatusAndBumpEpoch(_ context.Context, userID string, _ string, status int32) (int64, error) {
+	u, ok := s.users[userID]
+	if !ok {
+		return 0, errs.ErrRecordNotFound
+	}
+	u.Status = status
+	u.AuthEpoch++
+	return u.AuthEpoch, nil
+}
 
 type stubContactDB struct {
 	orgTreeMemberCounts           bool
@@ -179,6 +201,19 @@ func (s *stubContactDB) ListUserDepartments(_ context.Context, userID string) ([
 	for _, m := range s.members {
 		if m.UserID == userID {
 			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+func (s *stubContactDB) ListUsersDepartments(_ context.Context, userIDs []string) (map[string][]*model.UserDepartmentMember, error) {
+	set := make(map[string]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		set[id] = struct{}{}
+	}
+	out := make(map[string][]*model.UserDepartmentMember, len(userIDs))
+	for _, m := range s.members {
+		if _, ok := set[m.UserID]; ok {
+			out[m.UserID] = append(out[m.UserID], m)
 		}
 	}
 	return out, nil
@@ -302,9 +337,6 @@ func (s *stubContactDB) ListAllEmployeeRecords(_ context.Context) ([]*model.OrgE
 	}
 	return out, nil
 }
-func (s *stubContactDB) AreInSameOrgDirectory(_ context.Context, _, _ string) (bool, error) {
-	return false, nil
-}
 func (s *stubContactDB) ListRelations(_ context.Context, _ string, _ int64) ([]*model.ContactRelation, error) {
 	return nil, nil
 }
@@ -339,7 +371,11 @@ func (s *stubContactDB) ListRequests(_ context.Context, _ string, _ int64) ([]*m
 }
 
 func makeSeededUser(id, account, nickname, rawPass string) *model.User {
-	hash, salt := securetools.HashPassword(rawPass)
+	hash, hashErr := securetools.HashPassword(rawPass)
+	if hashErr != nil {
+		panic(hashErr)
+	}
+	salt := ""
 	return &model.User{
 		UserID:    id,
 		Account:   account,
@@ -369,7 +405,7 @@ func TestCompactOrgSettingsCommit(t *testing.T) {
 	users := &stubUserController{users: map[string]*model.User{founder.UserID: founder}}
 	contacts := &settingsOnlyContact{stubContactDB: &stubContactDB{version: 5}}
 	tokens := token.New(1, "admin-test-secret")
-	api := NewAdminApi(users, contacts, nil, nil, rpcclient.User{}, tokens, []string{founder.Account}, &testOrgJournal{})
+	api := NewAdminApi(users, contacts, nil, nil, tokens, []string{founder.Account}, &testOrgJournal{})
 	router := gin.New()
 	registerAdminRoutes(router, api)
 	jwt, err := tokens.CreateToken(founder.UserID)
@@ -428,7 +464,7 @@ func TestOrgWriteResumesAfterProfileFailure(t *testing.T) {
 	}
 	commit := func() *httptest.ResponseRecorder {
 		// New API instance with the same persisted state simulates a restart.
-		api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, tokens, []string{"owner"}, journal)
+		api := NewAdminApi(users, db, nil, nil, tokens, []string{"owner"}, journal)
 		router := gin.New()
 		registerAdminRoutes(router, api)
 		req := httptest.NewRequest(http.MethodPost, "/admin/org/commit", strings.NewReader(`{"expectedVersion":5,"departments":[{"deptID":"tmp_d","name":"team"}],"members":[{"deptID":"tmp_d","userID":"founder"}]}`))
@@ -516,7 +552,7 @@ func TestOrgWriteSupersededDoesNotBrickRecovery(t *testing.T) {
 		},
 	}
 	tokens := token.New(1, "test-secret")
-	api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, tokens, []string{"owner"}, journal)
+	api := NewAdminApi(users, db, nil, nil, tokens, []string{"owner"}, journal)
 
 	restored, _, err := api.resumeOrgWrite(context.Background())
 	if err != nil {
@@ -560,7 +596,7 @@ func TestOrgWriteCompletedBeforeJournalFinishDoesNotOverwriteUser(t *testing.T) 
 			},
 		},
 	}
-	api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, token.New(1, "test-secret"), []string{"owner"}, journal)
+	api := NewAdminApi(users, db, nil, nil, token.New(1, "test-secret"), []string{"owner"}, journal)
 	restored, version, err := api.resumeOrgWrite(context.Background())
 	if err != nil || restored == nil || version != 6 || journal.p != nil {
 		t.Fatalf("expected clean finish for already-committed plan: restored=%+v ver=%d err=%v journal=%+v", restored, version, err, journal.p)
@@ -581,7 +617,7 @@ func TestOrgPagesReadRecoversPendingWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := NewAdminApi(users, db, nil, nil, rpcclient.User{}, tokens, []string{"owner"}, journal)
+	api := NewAdminApi(users, db, nil, nil, tokens, []string{"owner"}, journal)
 	router := gin.New()
 	registerAdminRoutes(router, api)
 
@@ -641,7 +677,7 @@ func TestFounderAuthAndOrgApply(t *testing.T) {
 	}
 	contactDB := &stubContactDB{}
 	tok := token.New(1, "admin-test-secret")
-	apiAdmin := NewAdminApi(userCtrl, contactDB, nil, nil, rpcclient.User{}, tok, []string{"10000"}, &testOrgJournal{})
+	apiAdmin := NewAdminApi(userCtrl, contactDB, nil, nil, tok, []string{"10000"}, &testOrgJournal{})
 
 	r := gin.New()
 	r.Use(gin.Recovery(), adminCorsHandler)
@@ -707,6 +743,22 @@ func TestFounderAuthAndOrgApply(t *testing.T) {
 		}
 	}
 
+	for _, disabled := range []bool{true, false} {
+		if disabled {
+			founder.Status = model.UserStatusDisabled
+		} else {
+			founder.Status = model.UserStatusActive
+			founder.AuthEpoch++
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/admin/org/snapshot", nil)
+		req.Header.Set("token", adminJWT)
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("invalid founder session accepted: %d", rec.Code)
+		}
+	}
+	founder.AuthEpoch--
 	// 4. Unauthenticated snapshot request rejected with 401
 	{
 		rec := httptest.NewRecorder()
@@ -983,4 +1035,18 @@ func TestFounderAuthAndOrgApply(t *testing.T) {
 		}
 	})
 
+}
+
+func TestImportKeepsDisabledAccount(t *testing.T) {
+	u := makeSeededUser("u", "disabled", "Before", "password")
+	u.Status = model.UserStatusDisabled
+	users := &stubUserController{users: map[string]*model.User{u.UserID: u}}
+	api := NewAdminApi(users, nil, nil, nil, token.New(1, "test"), nil, &testOrgJournal{})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	if err := api.importUsersWithOrg(c, []definition.User{{Account: "disabled", Nickname: "After"}}); err != nil {
+		t.Fatal(err)
+	}
+	if users.users[u.UserID].Status != model.UserStatusDisabled {
+		t.Fatal("import reactivated disabled account")
+	}
 }

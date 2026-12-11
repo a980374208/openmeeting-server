@@ -2,21 +2,27 @@ package events
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"strconv"
+	"strings"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 )
 
 const (
-	MaxInboxEvents = 500
-	InboxTTL       = 7 * 24 * time.Hour
+	MaxInboxEvents         = 500
+	InboxTTL               = 7 * 24 * time.Hour
+	UserPubSubShards       = 16
+	UserShardChannelPrefix = "om:pubsub:user:shard:"
 
 	TypeHelloOK                = "hello_ok"
 	TypePong                   = "pong"
 	TypeSessionKicked          = "session.kicked"
+	TypeSessionDevicesChanged  = "session.devices_changed"
 	TypeContactRelationUpdated = "contact.relation_updated"
 	TypeContactRequestReceived = "contact.request_received"
 	TypeContactRequestHandled  = "contact.request_handled"
@@ -28,6 +34,7 @@ const (
 	TypeCallRejected           = "call.rejected"
 	TypeCallCancelled          = "call.cancelled"
 	TypeCallTimeout            = "call.timeout"
+	TypeCallHandledElsewhere   = "call.handled_elsewhere"
 )
 
 type Envelope struct {
@@ -41,6 +48,68 @@ func UserPubSubChannel(userID string) string {
 	return "om:pubsub:user:" + userID
 }
 
+func UserShardIndex(userID string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	return int(h.Sum32() % UserPubSubShards)
+}
+
+func UserShardPubSubChannel(shard int) string {
+	if shard < 0 || shard >= UserPubSubShards {
+		shard = ((shard % UserPubSubShards) + UserPubSubShards) % UserPubSubShards
+	}
+	return UserShardChannelPrefix + strconv.Itoa(shard)
+}
+
+func UserShardPubSubChannels() []string {
+	out := make([]string, UserPubSubShards)
+	for i := 0; i < UserPubSubShards; i++ {
+		out[i] = UserShardPubSubChannel(i)
+	}
+	return out
+}
+
+type ShardedUserEvent struct {
+	UserID   string          `json:"userID"`
+	Envelope json.RawMessage `json:"envelope"`
+}
+
+func MarshalShardedUserEvent(userID string, rawEnv []byte) ([]byte, error) {
+	return json.Marshal(ShardedUserEvent{
+		UserID:   userID,
+		Envelope: json.RawMessage(rawEnv),
+	})
+}
+
+func ParseShardedUserEvent(raw []byte) (string, []byte, bool) {
+	var msg ShardedUserEvent
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return "", nil, false
+	}
+	uid := strings.TrimSpace(msg.UserID)
+	if uid == "" || len(msg.Envelope) == 0 {
+		return "", nil, false
+	}
+	return uid, []byte(msg.Envelope), true
+}
+
+var luaPublishDurableEvent = goredis.NewScript(`
+local seq = redis.call("INCR", KEYS[1])
+redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+local env
+if ARGV[4] ~= "" then
+	env = '{"type":' .. ARGV[2] .. ',"seq":' .. seq .. ',"timestampMs":' .. ARGV[3] .. ',"payload":' .. ARGV[4] .. '}'
+else
+	env = '{"type":' .. ARGV[2] .. ',"seq":' .. seq .. ',"timestampMs":' .. ARGV[3] .. '}'
+end
+redis.call("ZADD", KEYS[2], seq, env)
+redis.call("ZREMRANGEBYRANK", KEYS[2], 0, tonumber(ARGV[5]))
+redis.call("EXPIRE", KEYS[2], tonumber(ARGV[1]))
+local sharded = '{"userID":' .. ARGV[6] .. ',"envelope":' .. env .. '}'
+redis.call("PUBLISH", ARGV[7], sharded)
+return seq
+`)
+
 func PresencePubSubChannel() string {
 	return "om:pubsub:presence"
 }
@@ -49,12 +118,11 @@ func OrgBroadcastPubSubChannel() string {
 	return "om:pubsub:org"
 }
 
-func userSeqKey(userID string) string {
-	return "om:evt:seq:" + userID
-}
-
-func userInboxKey(userID string) string {
-	return "om:evt:inbox:" + userID
+func (h *Hub) userEventKey(kind, userID string) string {
+	if _, clustered := h.rdb.(*goredis.ClusterClient); clustered {
+		return "om:evt:{" + hex.EncodeToString([]byte(userID)) + "}:" + kind
+	}
+	return "om:evt:" + kind + ":" + userID
 }
 
 type Hub struct {
@@ -69,39 +137,40 @@ func NewHub(rdb goredis.UniversalClient) *Hub {
 }
 
 // PublishDurableEvent allocates a per-user monotonic seq, stores the envelope
-// in a bounded 500-item ZSet window, and pushes it over Redis Pub/Sub.
+// in a bounded 500-item ZSet window, and pushes it over Redis Pub/Sub atomically.
 func (h *Hub) PublishDurableEvent(ctx context.Context, userID, eventType string, payload any) (int64, error) {
 	if h == nil || h.rdb == nil || userID == "" {
 		return 0, nil
 	}
-	seq, err := h.rdb.Incr(ctx, userSeqKey(userID)).Result()
+	var rawPayload []byte
+	var err error
+	if payload != nil {
+		rawPayload, err = json.Marshal(payload)
+		if err != nil {
+			return 0, err
+		}
+	}
+	typeJSON, err := json.Marshal(eventType)
 	if err != nil {
 		return 0, err
 	}
-	_ = h.rdb.Expire(ctx, userSeqKey(userID), InboxTTL).Err()
-
-	rawPayload, err := json.Marshal(payload)
+	userIDJSON, err := json.Marshal(userID)
 	if err != nil {
 		return 0, err
 	}
-	env := Envelope{
-		Type:        eventType,
-		Seq:         seq,
-		TimestampMs: time.Now().UnixMilli(),
-		Payload:     rawPayload,
-	}
-	rawEnv, err := json.Marshal(env)
-	if err != nil {
-		return 0, err
-	}
-
-	inbox := userInboxKey(userID)
-	pipe := h.rdb.Pipeline()
-	pipe.ZAdd(ctx, inbox, goredis.Z{Score: float64(seq), Member: string(rawEnv)})
-	pipe.ZRemRangeByRank(ctx, inbox, 0, -MaxInboxEvents-1)
-	pipe.Expire(ctx, inbox, InboxTTL)
-	pipe.Publish(ctx, UserPubSubChannel(userID), rawEnv)
-	_, err = pipe.Exec(ctx)
+	channel := UserShardPubSubChannel(UserShardIndex(userID))
+	seq, err := luaPublishDurableEvent.Run(
+		ctx,
+		h.rdb,
+		[]string{h.userEventKey("seq", userID), h.userEventKey("inbox", userID)},
+		int64(InboxTTL.Seconds()),
+		string(typeJSON),
+		time.Now().UnixMilli(),
+		string(rawPayload),
+		-MaxInboxEvents-1,
+		string(userIDJSON),
+		channel,
+	).Int64()
 	return seq, err
 }
 
@@ -124,12 +193,18 @@ func (h *Hub) PublishEphemeralEvent(ctx context.Context, userID, eventType strin
 	if err != nil {
 		return err
 	}
-	return h.rdb.Publish(ctx, UserPubSubChannel(userID), rawEnv).Err()
+	sharded, err := MarshalShardedUserEvent(userID, rawEnv)
+	if err != nil {
+		return err
+	}
+	return h.rdb.Publish(ctx, UserShardPubSubChannel(UserShardIndex(userID)), sharded).Err()
 }
 
 type SessionKickedPayload struct {
-	Reason    string `json:"reason"`
-	KeepToken string `json:"keepToken,omitempty"`
+	Reason           string   `json:"reason"`
+	KeepToken        string   `json:"keepToken,omitempty"`
+	KeepSessionID    string   `json:"keepSessionID,omitempty"`
+	TargetSessionIDs []string `json:"targetSessionIDs,omitempty"`
 }
 
 func (h *Hub) PublishSessionKicked(ctx context.Context, userID, reason, keepToken string) error {
@@ -137,6 +212,18 @@ func (h *Hub) PublishSessionKicked(ctx context.Context, userID, reason, keepToke
 		Reason:    reason,
 		KeepToken: keepToken,
 	})
+}
+
+func (h *Hub) PublishSessionKickedTargets(ctx context.Context, userID, reason, keepSessionID string, targetSessionIDs []string) error {
+	return h.PublishEphemeralEvent(ctx, userID, TypeSessionKicked, SessionKickedPayload{
+		Reason:           reason,
+		KeepSessionID:    keepSessionID,
+		TargetSessionIDs: targetSessionIDs,
+	})
+}
+
+func (h *Hub) PublishSessionDevicesChanged(ctx context.Context, userID string, payload any) error {
+	return h.PublishEphemeralEvent(ctx, userID, TypeSessionDevicesChanged, payload)
 }
 
 func (h *Hub) PublishOrgTreeUpdated(ctx context.Context, version int64) error {
@@ -165,7 +252,7 @@ func (h *Hub) ListSince(ctx context.Context, userID string, sinceSeq int64) (eve
 	if h == nil || h.rdb == nil || userID == "" {
 		return nil, 0, sinceSeq <= 0, nil
 	}
-	seqStr, err := h.rdb.Get(ctx, userSeqKey(userID)).Result()
+	seqStr, err := h.rdb.Get(ctx, h.userEventKey("seq", userID)).Result()
 	if err != nil && err != goredis.Nil {
 		return nil, 0, false, err
 	}
@@ -178,7 +265,7 @@ func (h *Hub) ListSince(ctx context.Context, userID string, sinceSeq int64) (eve
 	if latestSeq == 0 || sinceSeq >= latestSeq {
 		return []Envelope{}, latestSeq, false, nil
 	}
-	inbox := userInboxKey(userID)
+	inbox := h.userEventKey("inbox", userID)
 	oldest, err := h.rdb.ZRangeWithScores(ctx, inbox, 0, 0).Result()
 	if err != nil {
 		return nil, latestSeq, false, err

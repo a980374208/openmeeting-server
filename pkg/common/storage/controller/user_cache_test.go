@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/cachekey"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache"
@@ -45,6 +46,10 @@ func (s *spyUserDB) SearchByPrefix(_ context.Context, _, _ string, _ []string, _
 }
 func (s *spyUserDB) ListAll(_ context.Context, _ string, _, _ int64) ([]*model.User, int64, error) {
 	return nil, 0, nil
+}
+func (s *spyUserDB) IncrementAuthEpoch(_ context.Context, _ string) (int64, error) { return 1, nil }
+func (s *spyUserDB) UpdateStatusAndBumpEpoch(_ context.Context, _ string, _ int32) (int64, error) {
+	return 1, nil
 }
 
 type spyUserCache struct {
@@ -99,6 +104,9 @@ func (s *spyUserCache) GetUserByAccount(_ context.Context, _ string) (*model.Use
 	return nil, nil
 }
 func (s *spyUserCache) CacheUserToken(_ context.Context, _, _ string) error { return nil }
+func (s *spyUserCache) CacheUserTokenWithTTL(_ context.Context, _, _ string, _ time.Duration) error {
+	return nil
+}
 func (s *spyUserCache) GetUserToken(_ context.Context, _ string) (string, error) {
 	return "", nil
 }

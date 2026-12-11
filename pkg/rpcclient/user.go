@@ -16,11 +16,10 @@ package rpcclient
 
 import (
 	"context"
-	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
-	userfind "github.com/openimsdk/openmeeting-server/pkg/user"
 	"github.com/openimsdk/protocol/openmeeting/user"
-	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/utils/datautil"
+	userfind "github.com/openimsdk/openmeeting-server/pkg/user"
+	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
 	"strings"
 )
 
@@ -65,48 +64,6 @@ func (u *User) GetUsersInfoMap(ctx context.Context, userIDs []string) (map[strin
 		return nil, err
 	}
 	return datautil.SliceToMap(users, func(e *user.UserInfo) string {
-		return e.UserID
-	}), nil
-}
-
-// GetPublicUserInfos retrieves public information for multiple users based on their user IDs.
-func (u *User) GetPublicUserInfos(
-	ctx context.Context,
-	userIDs []string,
-	complete bool,
-) ([]*sdkws.PublicUserInfo, error) {
-	users, err := u.GetUsersInfo(ctx, userIDs)
-	if err != nil {
-		return nil, err
-	}
-	return datautil.Slice(users, func(e *user.UserInfo) *sdkws.PublicUserInfo {
-		return &sdkws.PublicUserInfo{
-			UserID:   e.UserID,
-			Nickname: e.Nickname,
-		}
-	}), nil
-}
-
-// GetPublicUserInfo retrieves public information for a single user based on the provided user ID.
-func (u *User) GetPublicUserInfo(ctx context.Context, userID string) (*sdkws.PublicUserInfo, error) {
-	users, err := u.GetPublicUserInfos(ctx, []string{userID}, true)
-	if err != nil {
-		return nil, err
-	}
-	return users[0], nil
-}
-
-// GetPublicUserInfoMap retrieves a map of public user information indexed by their user IDs.
-func (u *User) GetPublicUserInfoMap(
-	ctx context.Context,
-	userIDs []string,
-	complete bool,
-) (map[string]*sdkws.PublicUserInfo, error) {
-	users, err := u.GetPublicUserInfos(ctx, userIDs, complete)
-	if err != nil {
-		return nil, err
-	}
-	return datautil.SliceToMap(users, func(e *sdkws.PublicUserInfo) string {
 		return e.UserID
 	}), nil
 }

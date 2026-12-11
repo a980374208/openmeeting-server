@@ -20,7 +20,15 @@ import (
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
+	goredis "github.com/redis/go-redis/v9"
 )
+
+var luaReleaseAgentLock = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 
 const (
 	agentClaimLockTTL    = 5 * time.Second
@@ -83,10 +91,8 @@ func (s *meetingServer) acquireDistributedAgentLock(ctx context.Context, meeting
 	return func() {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		// Release only if still owned by this token.
-		if cur, getErr := s.rdb.Get(releaseCtx, key).Result(); getErr == nil && cur == token {
-			_ = s.rdb.Del(releaseCtx, key).Err()
-		}
+		// Release atomically only if still owned by this token.
+		_ = luaReleaseAgentLock.Run(releaseCtx, s.rdb, []string{key}, token).Err()
 	}, nil
 }
 
@@ -181,13 +187,6 @@ func (s *meetingServer) isActiveMeetingMember(ctx context.Context, meetingID str
 	for _, p := range participants {
 		if p != nil && p.GetIdentity() == userID {
 			return true, nil
-		}
-	}
-	if metaData != nil {
-		for _, pd := range metaData.PersonalData {
-			if pd != nil && pd.UserID == userID {
-				return true, nil
-			}
 		}
 	}
 	return false, nil

@@ -10,14 +10,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
 	adminweb "github.com/openimsdk/openmeeting-server/internal/api/admin/web"
+	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache/redis"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/controller"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/database/mgo"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
-	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	userfind "github.com/openimsdk/openmeeting-server/pkg/user"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/tools/db/mongoutil"
@@ -52,41 +51,59 @@ func adminCorsHandler(c *gin.Context) {
 	c.Next()
 }
 
-func newAdminGinRouter(ctx context.Context, disCov discovery.SvcDiscoveryRegistry, config *Config) (*gin.Engine, error) {
+func newAdminGinRouter(ctx context.Context, disCov discovery.SvcDiscoveryRegistry, config *Config, extraMiddleware ...gin.HandlerFunc) (*gin.Engine, func(), error) {
 	disCov.AddOption(mw.GrpcClient(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultServiceConfig(fmt.Sprintf(`{"LoadBalancingPolicy": "%s"}`, "round_robin")))
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), adminCorsHandler)
+	_ = r.SetTrustedProxies(config.AdminAPI.TrustedProxies)
+	middlewares := []gin.HandlerFunc{gin.Recovery(), adminCorsHandler}
+	middlewares = append(middlewares, extraMiddleware...)
+	r.Use(middlewares...)
 
 	// init storage
 	mgoCli, err := mongoutil.NewMongoDB(ctx, config.Mongo.Build())
 	if err != nil {
-		return nil, errs.WrapMsg(err, "admin init mongo failed")
+		return nil, nil, errs.WrapMsg(err, "admin init mongo failed")
 	}
 	rdb, err := redisutil.NewRedisClient(ctx, config.Redis.Build())
 	if err != nil {
-		return nil, errs.WrapMsg(err, "admin init redis failed")
+		_ = mgoCli.GetDB().Client().Disconnect(context.Background())
+		return nil, nil, errs.WrapMsg(err, "admin init redis failed")
+	}
+	cleanup := func() {
+		if rdb != nil {
+			_ = rdb.Close()
+		}
+		_ = mgoCli.GetDB().Client().Disconnect(context.Background())
 	}
 
 	userDB, err := mgo.NewUserMongo(mgoCli.GetDB())
 	if err != nil {
-		return nil, errs.WrapMsg(err, "admin init user mongo failed")
+		cleanup()
+		return nil, nil, errs.WrapMsg(err, "admin init user mongo failed")
 	}
 	contactDB, err := mgo.NewContactMongo(mgoCli.GetDB())
 	if err != nil {
-		return nil, errs.WrapMsg(err, "admin init contact mongo failed")
+		cleanup()
+		return nil, nil, errs.WrapMsg(err, "admin init contact mongo failed")
 	}
 	userCache := redis.NewUser(rdb, userDB, redis.GetDefaultOpt())
 	database := controller.NewUser(userDB, userCache, mgoCli.GetTx())
 
-	user := userfind.NewMeeting(disCov, config.Share.RpcRegisterName.User)
-	userRpc := rpcclient.NewUser(user)
-	adminToken := token.New(config.AdminAPI.Expire, config.AdminAPI.Secret)
-	u := NewAdminApi(database, contactDB, rdb, events.NewHub(rdb), *userRpc, adminToken, config.AdminAPI.OrgFounders, mongoOrgJournal{mgoCli.GetDB().Collection("org_meta")})
+	sessionRpc := userfind.NewSessionAuthClient(disCov, config.Share.RpcRegisterName.User)
+	tokCfg := config.AdminAPI.EffectiveToken()
+	adminToken := token.NewWithOptions(token.TokenOptions{
+		Secret:          tokCfg.Secret,
+		PreviousSecrets: tokCfg.PreviousSecrets,
+		Expires:         time.Duration(tokCfg.Expires) * 24 * time.Hour,
+	})
+	u := NewAdminApi(database, contactDB, rdb, events.NewHub(rdb), adminToken, config.AdminAPI.OrgFounders, mongoOrgJournal{mgoCli.GetDB().Collection("org_meta")})
+	u.sessionClient = sessionRpc
 	u.orgReader = newOrgPageReader(mgoCli.GetDB())
 	if restored, version, err := u.resumeOrgWrite(ctx); err != nil {
-		return nil, errs.WrapMsg(err, "resume organization write")
+		cleanup()
+		return nil, nil, errs.WrapMsg(err, "resume organization write")
 	} else if restored != nil && u.eventHub != nil {
 		_ = u.eventHub.PublishOrgTreeUpdated(ctx, version)
 	}
@@ -98,7 +115,7 @@ func newAdminGinRouter(ctx context.Context, disCov discovery.SvcDiscoveryRegistr
 	}
 
 	registerAdminRoutes(r, u)
-	return r, nil
+	return r, cleanup, nil
 }
 
 func registerAdminRoutes(r *gin.Engine, u *ApiAdmin) {
@@ -168,6 +185,8 @@ func registerAdminRoutes(r *gin.Engine, u *ApiAdmin) {
 			founderGroup.POST("/org/upsert_department", u.UpsertDepartment)
 			founderGroup.POST("/user/import/json", u.ImportUserByJson)
 			founderGroup.POST("/user/import/xlsx", u.ImportUserByXlsx)
+			founderGroup.POST("/user/set_status", u.SetUserStatus)
+			founderGroup.POST("/user/force_logout", u.ForceLogoutUser)
 		}
 	}
 }

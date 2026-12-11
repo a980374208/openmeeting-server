@@ -39,7 +39,52 @@ type User struct {
 	PrimaryDeptIDs []string `bson:"primary_dept_ids,omitempty"`
 	SearchTokens   []string `bson:"search_tokens,omitempty"`
 	Status         int32    `bson:"status"`
+	AuthEpoch      int64    `bson:"auth_epoch,omitempty"`
 	UpdatedAt      int64    `bson:"updated_at,omitempty"`
+}
+
+// TokensForField generates normalized lowercase search tokens for a single field.
+func TokensForField(raw string) []string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil
+	}
+	seen := make(map[string]struct{}, 8)
+	var out []string
+	appendUnique := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if _, ok := seen[tok]; !ok {
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	appendUnique(trimmed)
+	// Split by whitespace / separators to allow word-level prefix queries.
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '/' || r == '-' || r == '_' || r == '@' || r == '.'
+	})
+	for _, p := range parts {
+		appendUnique(p)
+	}
+	// Also emit rune-suffixes for short CJK names so searching given name works.
+	runes := []rune(trimmed)
+	if len(runes) >= 2 && len(runes) <= 8 {
+		hasCJK := false
+		for _, r := range runes {
+			if unicode.Is(unicode.Han, r) {
+				hasCJK = true
+				break
+			}
+		}
+		if hasCJK {
+			for i := 1; i < len(runes); i++ {
+				appendUnique(string(runes[i:]))
+			}
+		}
+	}
+	return out
 }
 
 // BuildSearchTokens generates normalized lowercase search tokens for safe prefix
@@ -51,50 +96,14 @@ func BuildSearchTokens(u *User, extraTerms ...string) []string {
 	seen := make(map[string]struct{}, 16)
 	var out []string
 	addToken := func(raw string) {
-		trimmed := strings.ToLower(strings.TrimSpace(raw))
-		if trimmed == "" {
-			return
-		}
-		if _, ok := seen[trimmed]; !ok {
-			seen[trimmed] = struct{}{}
-			out = append(out, trimmed)
-		}
-		// Split by whitespace / separators to allow word-level prefix queries.
-		parts := strings.FieldsFunc(trimmed, func(r rune) bool {
-			return unicode.IsSpace(r) || r == '/' || r == '-' || r == '_' || r == '@' || r == '.'
-		})
-		for _, p := range parts {
-			if p == "" {
-				continue
-			}
-			if _, ok := seen[p]; !ok {
-				seen[p] = struct{}{}
-				out = append(out, p)
-			}
-		}
-		// Also emit rune-suffixes for short CJK names so searching given name works.
-		runes := []rune(trimmed)
-		if len(runes) >= 2 && len(runes) <= 8 {
-			hasCJK := false
-			for _, r := range runes {
-				if unicode.Is(unicode.Han, r) {
-					hasCJK = true
-					break
-				}
-			}
-			if hasCJK {
-				for i := 1; i < len(runes); i++ {
-					sub := string(runes[i:])
-					if _, ok := seen[sub]; !ok {
-						seen[sub] = struct{}{}
-						out = append(out, sub)
-					}
-				}
+		for _, tok := range TokensForField(raw) {
+			if _, ok := seen[tok]; !ok {
+				seen[tok] = struct{}{}
+				out = append(out, tok)
 			}
 		}
 	}
 
-	addToken(u.UserID)
 	addToken(u.Account)
 	addToken(u.Nickname)
 	addToken(u.EmployeeNo)
@@ -104,4 +113,27 @@ func BuildSearchTokens(u *User, extraTerms ...string) []string {
 		addToken(term)
 	}
 	return out
+}
+
+// LegacyUserIDTokensToStrip returns tokens generated solely from u.UserID that
+// do not collide with any active searchable field token on u.
+func LegacyUserIDTokensToStrip(u *User) []string {
+	if u == nil {
+		return nil
+	}
+	idTokens := TokensForField(u.UserID)
+	if len(idTokens) == 0 {
+		return nil
+	}
+	keep := make(map[string]struct{}, 16)
+	for _, tok := range BuildSearchTokens(u) {
+		keep[tok] = struct{}{}
+	}
+	var strip []string
+	for _, tok := range idTokens {
+		if _, ok := keep[tok]; !ok {
+			strip = append(strip, tok)
+		}
+	}
+	return strip
 }

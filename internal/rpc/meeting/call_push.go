@@ -131,6 +131,26 @@ func (s *meetingServer) clearUserPushTokens(ctx context.Context, userID string) 
 	}
 }
 
+func (s *meetingServer) clearUserDevicePushTokens(ctx context.Context, userID string, deviceIDs []string) {
+	if userID == "" {
+		return
+	}
+	if len(deviceIDs) == 0 {
+		s.clearUserPushTokens(ctx, userID)
+		return
+	}
+	store := s.effectivePushTokenStore()
+	for _, did := range deviceIDs {
+		did = strings.TrimSpace(did)
+		if did == "" {
+			continue
+		}
+		if err := store.Delete(ctx, userID, did, ""); err != nil {
+			log.ZWarn(ctx, "clear user device push token failed", err, "userID", userID, "deviceID", did)
+		}
+	}
+}
+
 func (s *meetingServer) RegisterPushToken(ctx context.Context, req *callrpc.RegisterPushTokenReq) (*callrpc.RegisterPushTokenResp, error) {
 	userID, err := resolveAuthenticatedUserID(ctx, req.UserID)
 	if err != nil {

@@ -97,6 +97,13 @@ func (x *LiveKit) GetAgentJoinToken(ctx context.Context, opts rtc.AgentTokenOpti
 		return "", "", 0, errs.WrapMsg(err, "marshal agent metadata failed")
 	}
 
+	generation, err := x.admissionGeneration(ctx, opts.RoomID, opts.AgentIdentity, nil, false)
+	if err != nil {
+		return "", "", 0, err
+	}
+	if generation != "" {
+		attrs[admissionAttribute] = generation
+	}
 	claims := liveKitAgentClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    x.conf.ApiKey,

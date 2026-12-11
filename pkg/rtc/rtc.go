@@ -3,7 +3,6 @@ package rtc
 import (
 	"context"
 	"github.com/livekit/protocol/livekit"
-	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	"github.com/openimsdk/protocol/openmeeting/meeting"
 )
 
@@ -31,7 +30,7 @@ type MeetingRtc interface {
 	GetJoinToken(ctx context.Context, roomID, identity string, metadata *meeting.ParticipantMetaData, isListener bool) (string, string, error)
 	GetAgentJoinToken(ctx context.Context, opts AgentTokenOptions) (token string, liveURL string, expiresAt int64, err error)
 	ListOnlineAgents(ctx context.Context, roomID string) ([]OnlineAgentInfo, error)
-	CreateRoom(ctx context.Context, roomID, identify string, roomMetaData *meeting.MeetingMetadata, participantMetaData *meeting.ParticipantMetaData, userRpc *rpcclient.User) (sID, token, liveUrl string, err error)
+	CreateRoom(ctx context.Context, roomID, identify string, roomMetaData *meeting.MeetingMetadata, participantMetaData *meeting.ParticipantMetaData) (sID, token, liveUrl string, err error)
 	GetRoomData(ctx context.Context, roomID string) (*meeting.MeetingMetadata, error)
 	GetAllRooms(ctx context.Context) ([]*livekit.Room, error)
 	GetRoom(ctx context.Context, roomID string) (*livekit.Room, error)
@@ -45,4 +44,11 @@ type MeetingRtc interface {
 	GetParticipantUserIDs(ctx context.Context, roomID string) ([]string, error)
 	UpdateParticipantData(ctx context.Context, data *meeting.ParticipantMetaData, roomID, userID string) error
 	GetParticipantMetaData(ctx context.Context, roomID, userID string) (*meeting.ParticipantMetaData, error)
+}
+
+// RevocableAdmission is implemented by the self-hosted signaling adapter.
+type RevocableAdmission interface {
+	KickParticipant(context.Context, string, string) error
+	InvitationAdmissionVersion(context.Context, string, string) (string, error)
+	GetInvitedJoinToken(context.Context, string, string, *meeting.ParticipantMetaData, string) (string, string, error)
 }

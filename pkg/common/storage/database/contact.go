@@ -19,6 +19,7 @@ type Contact interface {
 	ListDepartmentMembers(ctx context.Context, deptID string, offset, limit int64) ([]*model.UserDepartmentMember, int64, error)
 	ListAllDepartmentMembers(ctx context.Context) ([]*model.UserDepartmentMember, error)
 	ListUserDepartments(ctx context.Context, userID string) ([]*model.UserDepartmentMember, error)
+	ListUsersDepartments(ctx context.Context, userIDs []string) (map[string][]*model.UserDepartmentMember, error)
 	ReplaceOrgSnapshot(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, minVersion int64) (int64, error)
 	BumpOrgTreeVersion(ctx context.Context, minVersion int64) (int64, error)
 	GetOrgTreeMemberCounts(ctx context.Context) (bool, error)
@@ -35,7 +36,6 @@ type Contact interface {
 	MarkEmployeeRecordRemoved(ctx context.Context, userID string, removedAt int64, reason, removedByUserID, removedByAccount string, lastDeptNames []string) (int64, error)
 	ListUserEmployeeRecords(ctx context.Context, userID string) ([]*model.OrgEmployeeRecord, error)
 	ListAllEmployeeRecords(ctx context.Context) ([]*model.OrgEmployeeRecord, error)
-	AreInSameOrgDirectory(ctx context.Context, userA, userB string) (bool, error)
 
 	// Personal contacts & groups
 	ListRelations(ctx context.Context, ownerUserID string, updatedAfterMs int64) ([]*model.ContactRelation, error)

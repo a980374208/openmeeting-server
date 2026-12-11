@@ -5,11 +5,13 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"testing"
+	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/securetools"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
+	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	sysConstant "github.com/openimsdk/protocol/constant"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	pbuser "github.com/openimsdk/protocol/openmeeting/user"
@@ -51,6 +53,10 @@ func (s *secUserStorage) GetByAccount(_ context.Context, account string) (*model
 	return nil, errs.ErrRecordNotFound.WrapMsg("account not found")
 }
 func (s *secUserStorage) StoreToken(_ context.Context, userID, userToken string) error {
+	s.tokens[userID] = userToken
+	return nil
+}
+func (s *secUserStorage) StoreTokenWithTTL(_ context.Context, userID, userToken string, _ time.Duration) error {
 	s.tokens[userID] = userToken
 	return nil
 }
@@ -102,6 +108,23 @@ func (s *secUserStorage) SearchByPrefix(_ context.Context, _, _ string, _ []stri
 func (s *secUserStorage) ListAll(_ context.Context, _ string, _, _ int64) ([]*model.User, int64, error) {
 	return nil, 0, nil
 }
+func (s *secUserStorage) IncrementAuthEpoch(_ context.Context, userID string, _ string) (int64, error) {
+	u, ok := s.users[userID]
+	if !ok {
+		return 0, errs.ErrRecordNotFound
+	}
+	u.AuthEpoch++
+	return u.AuthEpoch, nil
+}
+func (s *secUserStorage) UpdateStatusAndBumpEpoch(_ context.Context, userID string, _ string, status int32) (int64, error) {
+	u, ok := s.users[userID]
+	if !ok {
+		return 0, errs.ErrRecordNotFound
+	}
+	u.Status = status
+	u.AuthEpoch++
+	return u.AuthEpoch, nil
+}
 
 type fakeCleanMeetingClient struct {
 	pbmeeting.MeetingServiceClient
@@ -123,7 +146,11 @@ func TestUserSecurity_DisabledLoginLegacyUpgradeLogoutIDORAndUpdatePassword(t *t
 	sum := md5.Sum([]byte(legacyPass + legacySalt))
 	legacyHash := hex.EncodeToString(sum[:])
 
-	bcryptHash, bcryptSalt := securetools.HashPassword("active123")
+	bcryptHash, hashErr := securetools.HashPassword("active123")
+	if hashErr != nil {
+		panic(hashErr)
+	}
+	bcryptSalt := ""
 
 	store := &secUserStorage{
 		users: map[string]*model.User{
@@ -193,21 +220,67 @@ func TestUserSecurity_DisabledLoginLegacyUpgradeLogoutIDORAndUpdatePassword(t *t
 	}
 	if _, err := srv.UpdateUserPassword(userCtxWithOp("u_legacy"), &pbuser.UpdateUserPasswordReq{
 		UserID:   "u_disabled",
-		Password: "newpass123",
+		Password: "新密码123",
 	}); err == nil {
 		t.Fatalf("expected cross-user password update to be rejected")
 	}
 	if _, err := srv.UpdateUserPassword(userCtxWithOp("u_legacy"), &pbuser.UpdateUserPasswordReq{
 		UserID:   "u_legacy",
-		Password: "newpass123",
+		Password: "新密码123",
 	}); err != nil {
 		t.Fatalf("self UpdateUserPassword failed: %v", err)
 	}
 	if store.lastAccount != "acc_legacy" {
 		t.Fatalf("expected UpdateProfile to pass account for cache invalidation, got %q", store.lastAccount)
 	}
-	if !securetools.CheckPassword("newpass123", store.users["u_legacy"].Password, store.users["u_legacy"].SaltValue) {
+	if !securetools.CheckPassword("新密码123", store.users["u_legacy"].Password, store.users["u_legacy"].SaltValue) {
 		t.Fatalf("expected updated password to verify")
+	}
+
+	// 4b. When HTTP gateway enforces current-password verification metadata, empty/wrong currentPassword or identical password must fail.
+	verifyCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		sysConstant.OpUserID, "u_legacy",
+		"cohavora-verify-current-password", "true",
+		"cohavora-current-password", "",
+	))
+	if _, err := srv.UpdateUserPassword(verifyCtx, &pbuser.UpdateUserPasswordReq{
+		UserID:   "u_legacy",
+		Password: "another99",
+	}); err == nil {
+		t.Fatalf("expected missing currentPassword to be rejected")
+	}
+	wrongCurrCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		sysConstant.OpUserID, "u_legacy",
+		"cohavora-verify-current-password", "true",
+		"cohavora-current-password", "wrong-old",
+	))
+	if _, err := srv.UpdateUserPassword(wrongCurrCtx, &pbuser.UpdateUserPasswordReq{
+		UserID:   "u_legacy",
+		Password: "another99",
+	}); err == nil {
+		t.Fatalf("expected wrong currentPassword to be rejected")
+	}
+	samePwdCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+		sysConstant.OpUserID, "u_legacy",
+		"cohavora-verify-current-password", "true",
+		"cohavora-current-password-bin", "新密码123",
+	))
+	if _, err := srv.UpdateUserPassword(samePwdCtx, &pbuser.UpdateUserPasswordReq{
+		UserID:   "u_legacy",
+		Password: "新密码123",
+	}); err == nil {
+		t.Fatalf("expected unchanged password to be rejected")
+	}
+	if _, err := srv.ChangePassword(userCtxWithOp("u_legacy"), &sessionrpc.ChangePasswordReq{UserID: "u_legacy", Password: "updated999", CurrentPassword: "错误口令"}); err == nil {
+		t.Fatal("wrong current password accepted")
+	}
+	if _, err := srv.ChangePassword(userCtxWithOp("u_legacy"), &sessionrpc.ChangePasswordReq{
+		UserID: "u_legacy", Password: "updated999", CurrentPassword: "新密码123",
+	}); err != nil {
+		t.Fatalf("UpdateUserPassword with verified currentPassword failed: %v", err)
+	}
+	if !securetools.CheckPassword("updated999", store.users["u_legacy"].Password, store.users["u_legacy"].SaltValue) {
+		t.Fatalf("expected newly updated password to verify")
 	}
 
 	// 5. Self logout clears token.

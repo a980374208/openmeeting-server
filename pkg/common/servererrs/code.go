@@ -24,6 +24,12 @@ const (
 	NotFoundAccountErr   = 100003 // not found user account
 	NotFoundUserTokenErr = 100004 // not found user token
 	KickOffMeetingError  = 100010
+	RefreshTokenInvalidError = 100011
+	AccountDisabledError     = 100012
+	PasswordChangedError     = 100013
+	SessionRevokedError      = 100014
+	RefreshTokenExpiredError = 100015
+	RefreshTokenReuseError   = 100016
 
 	MeetingUserLimitError          = 200001 // one user joins more than one meeting
 	MeetingPasswordError           = 200002 // password not match error

@@ -2,10 +2,7 @@ package api
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 	"io"
 	"net/http"
 	"strings"
@@ -30,32 +27,17 @@ func NewMeetingApi(client rpcclient.Meeting) MeetingApi {
 }
 
 // Creation accepts an explicit creator policy. Join and token responses only expose the stored policy.
-func roomPolicyContext(c *gin.Context) (context.Context, bool) {
+func creationPolicy(c *gin.Context) (*bool, bool) {
 	value := c.GetHeader("X-Meeting-E2EE-Required")
 	if value == "" {
-		return c, true
+		return nil, true
 	}
 	if value != "true" && value != "false" {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid meeting encryption policy"))
-		return c, false
+		return nil, false
 	}
-	const policyKey = "cohavora-create-e2ee"
-	inherited, _ := c.Value(constant.RpcCustomHeader).([]string)
-	keys := append(append([]string(nil), inherited...), policyKey)
-	ctx := context.WithValue(c, constant.RpcCustomHeader, keys)
-	return context.WithValue(ctx, policyKey, []string{value}), true
-}
-func respondWithRoomPolicy(c *gin.Context, resp any, md metadata.MD) {
-	data, err := protoMessageToMap(resp)
-	if err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid meeting response"))
-		return
-	}
-	values := md.Get("cohavora-room-e2ee")
-	if len(values) == 1 && (values[0] == "true" || values[0] == "false") {
-		data["e2eeRequired"] = values[0] == "true"
-	}
-	apiresp.GinSuccess(c, data)
+	required := value == "true"
+	return &required, true
 }
 
 func (m *MeetingApi) BookMeeting(c *gin.Context) {
@@ -79,11 +61,12 @@ func (m *MeetingApi) BookMeeting(c *gin.Context) {
 	if op := opUserID(c); op != "" && req.CreatorUserID == "" {
 		req.CreatorUserID = op
 	}
-	ctx, ok := roomPolicyContext(c)
+	policy, ok := creationPolicy(c)
 	if !ok {
 		return
 	}
-	resp, err := m.Client.BookMeeting(ctx, &req)
+	req.E2EeRequired = policy
+	resp, err := m.Client.BookMeeting(c, &req)
 	if err != nil {
 		apiresp.GinError(c, err)
 		return
@@ -108,17 +91,14 @@ func (m *MeetingApi) BookMeeting(c *gin.Context) {
 			savedInvitees = iResp.InviteeUserIDs
 		}
 	}
-	dataMap, err := protoMessageToMap(resp)
-	if err != nil {
+	if len(savedInvitees) == 0 {
 		apiresp.GinSuccess(c, resp)
 		return
 	}
-	if len(savedInvitees) > 0 {
-		if detailMap, ok := dataMap["detail"].(map[string]any); ok {
-			detailMap["inviteeUserIDs"] = savedInvitees
-		}
-	}
-	apiresp.GinSuccess(c, dataMap)
+	apiresp.GinSuccess(c, struct {
+		*meeting.BookMeetingResp
+		Detail meetingHTTPDetail `json:"detail"`
+	}{resp, meetingHTTPDetail{resp.Detail, savedInvitees}})
 }
 
 func (m *MeetingApi) CreateImmediateMeeting(c *gin.Context) {
@@ -127,49 +107,25 @@ func (m *MeetingApi) CreateImmediateMeeting(c *gin.Context) {
 		apiresp.GinError(c, err)
 		return
 	}
-	ctx, ok := roomPolicyContext(c)
+	policy, ok := creationPolicy(c)
 	if !ok {
 		return
 	}
-	var md metadata.MD
-	resp, err := m.Client.CreateImmediateMeeting(ctx, req, grpc.Header(&md))
+	req.E2EeRequired = policy
+	resp, err := m.Client.CreateImmediateMeeting(c, req)
 	if err != nil {
 		apiresp.GinError(c, err)
 		return
 	}
-	respondWithRoomPolicy(c, resp, md)
+	apiresp.GinSuccess(c, resp)
 }
 
 func (m *MeetingApi) JoinMeeting(c *gin.Context) {
-	req, err := a2r.ParseRequest[meeting.JoinMeetingReq](c)
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	ctx := c
-	var md metadata.MD
-	resp, err := m.Client.JoinMeeting(ctx, req, grpc.Header(&md))
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	respondWithRoomPolicy(c, resp, md)
+	a2r.Call(meeting.MeetingServiceClient.JoinMeeting, m.Client, c)
 }
 
 func (m *MeetingApi) GetMeetingToken(c *gin.Context) {
-	req, err := a2r.ParseRequest[meeting.GetMeetingTokenReq](c)
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	ctx := c
-	var md metadata.MD
-	resp, err := m.Client.GetMeetingToken(ctx, req, grpc.Header(&md))
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	respondWithRoomPolicy(c, resp, md)
+	a2r.Call(meeting.MeetingServiceClient.GetMeetingToken, m.Client, c)
 }
 
 func (m *MeetingApi) LeaveMeeting(c *gin.Context) {
@@ -191,31 +147,32 @@ func (m *MeetingApi) GetMeetings(c *gin.Context) {
 		apiresp.GinError(c, err)
 		return
 	}
-	dataMap, err := protoMessageToMap(resp)
-	if err != nil || m.CallClient == nil {
+	if m.CallClient == nil {
 		apiresp.GinSuccess(c, resp)
 		return
 	}
-	if details, ok := dataMap["meetingDetails"].([]any); ok && len(details) > 0 {
-		ids := make([]string, 0, len(details))
-		for _, item := range details {
-			if id := extractMeetingIDFromMap(item); id != "" {
-				ids = append(ids, id)
-			}
-		}
-		if invResp, iErr := m.CallClient.GetMeetingInviteesBatch(c, &callrpc.GetMeetingInviteesBatchReq{MeetingIDs: ids}); iErr == nil && invResp != nil {
-			for _, item := range details {
-				if mObj, ok := item.(map[string]any); ok {
-					if id := extractMeetingIDFromMap(mObj); id != "" {
-						if list := invResp.Invitees[id]; len(list) > 0 {
-							mObj["inviteeUserIDs"] = list
-						}
-					}
-				}
-			}
+	ids := make([]string, 0, len(resp.GetMeetingDetails()))
+	for _, detail := range resp.GetMeetingDetails() {
+		if id := detail.GetInfo().GetSystemGenerated().GetMeetingID(); id != "" {
+			ids = append(ids, id)
 		}
 	}
-	apiresp.GinSuccess(c, dataMap)
+	invitees := m.meetingInvitees(c, ids)
+	if len(invitees) == 0 {
+		apiresp.GinSuccess(c, resp)
+		return
+	}
+	details := make([]*meetingHTTPDetail, len(resp.MeetingDetails))
+	for i, detail := range resp.MeetingDetails {
+		if detail != nil {
+			id := detail.GetInfo().GetSystemGenerated().GetMeetingID()
+			details[i] = &meetingHTTPDetail{detail, invitees[id]}
+		}
+	}
+	apiresp.GinSuccess(c, struct {
+		*meeting.GetMeetingsResp
+		MeetingDetails []*meetingHTTPDetail `json:"meetingDetails"`
+	}{resp, details})
 }
 
 func (m *MeetingApi) GetMeeting(c *gin.Context) {
@@ -229,21 +186,17 @@ func (m *MeetingApi) GetMeeting(c *gin.Context) {
 		apiresp.GinError(c, err)
 		return
 	}
-	dataMap, err := protoMessageToMap(resp)
-	if err != nil || m.CallClient == nil {
-		apiresp.GinSuccess(c, resp)
-		return
-	}
-	if detailObj, ok := dataMap["meetingDetail"].(map[string]any); ok {
-		if id := extractMeetingIDFromMap(detailObj); id != "" {
-			if invResp, iErr := m.CallClient.GetMeetingInviteesBatch(c, &callrpc.GetMeetingInviteesBatchReq{MeetingIDs: []string{id}}); iErr == nil && invResp != nil {
-				if list := invResp.Invitees[id]; len(list) > 0 {
-					detailObj["inviteeUserIDs"] = list
-				}
-			}
+	id := resp.GetMeetingDetail().GetInfo().GetSystemGenerated().GetMeetingID()
+	if id != "" {
+		if users := m.meetingInvitees(c, []string{id})[id]; len(users) > 0 {
+			apiresp.GinSuccess(c, struct {
+				*meeting.GetMeetingResp
+				MeetingDetail meetingHTTPDetail `json:"meetingDetail"`
+			}{resp, meetingHTTPDetail{resp.MeetingDetail, users}})
+			return
 		}
 	}
-	apiresp.GinSuccess(c, dataMap)
+	apiresp.GinSuccess(c, resp)
 }
 
 func (m *MeetingApi) GetPersonalMeetingSettings(c *gin.Context) {
@@ -307,33 +260,20 @@ func (m *MeetingApi) UpdateMeeting(c *gin.Context) {
 	apiresp.GinSuccess(c, resp)
 }
 
-func protoMessageToMap(msg any) (map[string]any, error) {
-	raw, err := json.Marshal(msg)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+type meetingHTTPDetail struct {
+	*meeting.MeetingInfoSetting
+	InviteeUserIDs []string `json:"inviteeUserIDs,omitempty"`
 }
 
-func extractMeetingIDFromMap(detail any) string {
-	mObj, ok := detail.(map[string]any)
-	if !ok {
-		return ""
+func (m *MeetingApi) meetingInvitees(c *gin.Context, ids []string) map[string][]string {
+	if len(ids) == 0 || m.CallClient == nil {
+		return nil
 	}
-	info, ok := mObj["info"].(map[string]any)
-	if !ok {
-		return ""
+	resp, err := m.CallClient.GetMeetingInviteesBatch(c, &callrpc.GetMeetingInviteesBatchReq{MeetingIDs: ids})
+	if err != nil || resp == nil {
+		return nil
 	}
-	sys, ok := info["systemGenerated"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	id, _ := sys["meetingID"].(string)
-	return id
+	return resp.Invitees
 }
 
 func (m *MeetingApi) OperateMeetingAllStream(c *gin.Context) {

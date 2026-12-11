@@ -180,29 +180,75 @@ func (s *meetingServer) generateMeetingMetaData(ctx context.Context, info *model
 	return metaData, nil
 }
 
-func (s *meetingServer) getMeetingDetailSetting(ctx context.Context, info *model.MeetingInfo) (*pbmeeting.MeetingInfoSetting, error) {
-	metaData, err := s.meetingRtc.GetRoomData(ctx, info.MeetingID)
-	if info.Status == constant.InProgress {
-		if err != nil {
-			return nil, errs.WrapMsg(err, "current meeting ownership is unavailable")
-		}
-		if err := validateCatalogMetadata(info.MeetingID, metaData); err != nil {
-			return nil, err
-		}
-	} else if err != nil || validateCatalogMetadata(info.MeetingID, metaData) != nil {
-		metaData = nil
+func (s *meetingServer) batchCreatorsUserMap(ctx context.Context, lists ...[]*model.MeetingInfo) map[string]*pbuser.UserInfo {
+	if s.userRpc == nil {
+		return nil
 	}
-	return s.getMeetingDetailSettingWithMetadata(ctx, info, metaData)
+	seen := make(map[string]struct{})
+	var ids []string
+	for _, list := range lists {
+		for _, m := range list {
+			if m == nil || m.CreatorUserID == "" {
+				continue
+			}
+			if _, ok := seen[m.CreatorUserID]; !ok {
+				seen[m.CreatorUserID] = struct{}{}
+				ids = append(ids, m.CreatorUserID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	userMap, err := s.userRpc.GetUsersInfoMap(ctx, ids)
+	if err != nil {
+		return nil
+	}
+	return userMap
+}
+
+func (s *meetingServer) getMeetingDetailSetting(ctx context.Context, info *model.MeetingInfo) (*pbmeeting.MeetingInfoSetting, error) {
+	return s.getMeetingDetailSettingBatch(ctx, info, nil)
+}
+
+func (s *meetingServer) getMeetingDetailSettingBatch(ctx context.Context, info *model.MeetingInfo, userMap map[string]*pbuser.UserInfo) (*pbmeeting.MeetingInfoSetting, error) {
+	var metaData *pbmeeting.MeetingMetadata
+	if info.Status != constant.Completed {
+		var err error
+		metaData, err = s.meetingRtc.GetRoomData(ctx, info.MeetingID)
+		if info.Status == constant.InProgress {
+			if err != nil {
+				return nil, errs.WrapMsg(err, "current meeting ownership is unavailable")
+			}
+			if err := validateCatalogMetadata(info.MeetingID, metaData); err != nil {
+				return nil, err
+			}
+		} else if err != nil || validateCatalogMetadata(info.MeetingID, metaData) != nil {
+			metaData = nil
+		}
+	}
+	return s.getMeetingDetailSettingWithUserMap(ctx, info, metaData, userMap)
 }
 
 // The ongoing catalog passes its already-validated ListRooms snapshot here.
 // Reading the room again could mix two host revisions or silently use creator.
 func (s *meetingServer) getMeetingDetailSettingWithMetadata(ctx context.Context, info *model.MeetingInfo, metaData *pbmeeting.MeetingMetadata) (*pbmeeting.MeetingInfoSetting, error) {
+	return s.getMeetingDetailSettingWithUserMap(ctx, info, metaData, nil)
+}
+
+func (s *meetingServer) getMeetingDetailSettingWithUserMap(ctx context.Context, info *model.MeetingInfo, metaData *pbmeeting.MeetingMetadata, userMap map[string]*pbuser.UserInfo) (*pbmeeting.MeetingInfoSetting, error) {
 	// Fill in response data
-	userInfo, err := s.userRpc.GetUserInfo(ctx, info.CreatorUserID)
-	if err != nil {
-		log.ZError(ctx, "get user info failed", err, "userID", info.CreatorUserID)
-		return nil, errs.WrapMsg(err, "get user info failed")
+	var userInfo *pbuser.UserInfo
+	if userMap != nil {
+		userInfo = userMap[info.CreatorUserID]
+	}
+	if userInfo == nil {
+		var err error
+		userInfo, err = s.userRpc.GetUserInfo(ctx, info.CreatorUserID)
+		if err != nil {
+			log.ZError(ctx, "get user info failed", err, "userID", info.CreatorUserID)
+			return nil, errs.WrapMsg(err, "get user info failed")
+		}
 	}
 
 	systemInfo := &pbmeeting.SystemGeneratedMeetingInfo{
@@ -233,8 +279,9 @@ func (s *meetingServer) getMeetingDetailSettingWithMetadata(ctx context.Context,
 	}
 
 	meetingInfoSetting := &pbmeeting.MeetingInfoSetting{
-		Info:       meetingInfo,
-		RepeatInfo: repeatInfo,
+		E2EeRequired: info.E2EERequired,
+		Info:         meetingInfo,
+		RepeatInfo:   repeatInfo,
 	}
 	if info.Setting != "" {
 		setting := &pbmeeting.MeetingSetting{}
@@ -291,30 +338,6 @@ func (s *meetingServer) generateMeetingMetaData4Create(ctx context.Context, req 
 		Info:    meetingInfo,
 	}
 	return metaData, nil
-}
-
-// generateMeetingInfoSetting generates MeetingInfoSetting from the given request and meeting ID.
-func (s *meetingServer) generateClientRespMeetingSetting(
-	meetingSetting *pbmeeting.MeetingSetting,
-	defineMeetingInfo *pbmeeting.CreatorDefinedMeetingInfo, meeting *model.MeetingInfo) *pbmeeting.MeetingInfoSetting {
-	// Fill in response data
-	systemInfo := &pbmeeting.SystemGeneratedMeetingInfo{
-		CreatorUserID: meeting.CreatorUserID,
-		Status:        meeting.Status,
-		StartTime:     meeting.ScheduledTime, // Scheduled start time as the actual start time
-		MeetingID:     meeting.MeetingID,
-	}
-	// Combine system-generated and creator-defined info
-	meetingInfo := &pbmeeting.MeetingInfo{
-		SystemGenerated:       systemInfo,
-		CreatorDefinedMeeting: defineMeetingInfo,
-	}
-	// Create MeetingInfoSetting
-	meetingInfoSetting := &pbmeeting.MeetingInfoSetting{
-		Info:    meetingInfo,
-		Setting: meetingSetting,
-	}
-	return meetingInfoSetting
 }
 
 func (s *meetingServer) getDBUpdateData(ctx context.Context, info *model.MeetingInfo, req *pbmeeting.UpdateMeetingRequest) *map[string]any {
@@ -421,23 +444,4 @@ func (s *meetingServer) updateSettings(info *model.MeetingInfo, updateData *map[
 		}
 		(*updateData)["setting"] = updateString
 	}
-}
-
-func (s *meetingServer) mergeAndUnique(array1, array2 []string) []string {
-	exists := make(map[string]bool)
-	var result []string
-
-	for _, v := range array1 {
-		if !exists[v] {
-			exists[v] = true
-			result = append(result, v)
-		}
-	}
-	for _, v := range array2 {
-		if !exists[v] {
-			exists[v] = true
-			result = append(result, v)
-		}
-	}
-	return result
 }

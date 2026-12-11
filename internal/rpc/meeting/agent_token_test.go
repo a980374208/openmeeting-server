@@ -9,7 +9,6 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/agentrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
-	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	"github.com/openimsdk/openmeeting-server/pkg/rtc"
 	rtclivekit "github.com/openimsdk/openmeeting-server/pkg/rtc/livekit"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
@@ -57,7 +56,7 @@ func (f *fakeMeetingRtc) GetAgentJoinToken(ctx context.Context, opts rtc.AgentTo
 	return f.signer.GetAgentJoinToken(ctx, opts)
 }
 
-func (f *fakeMeetingRtc) CreateRoom(ctx context.Context, roomID, identify string, roomMetaData *pbmeeting.MeetingMetadata, participantMetaData *pbmeeting.ParticipantMetaData, userRpc *rpcclient.User) (string, string, string, error) {
+func (f *fakeMeetingRtc) CreateRoom(ctx context.Context, roomID, identify string, roomMetaData *pbmeeting.MeetingMetadata, participantMetaData *pbmeeting.ParticipantMetaData) (string, string, string, error) {
 	return "", "", "", nil
 }
 
@@ -97,6 +96,11 @@ func TestRequestAgentToken_SuccessConflictAndHostTakeover(t *testing.T) {
 		},
 	}
 	srv := newTestMeetingServer(fake)
+
+	meta.PersonalData = []*pbmeeting.PersonalData{{UserID: "former_member"}}
+	if _, err := srv.RequestAgentToken(ctx, &agentrpc.RequestAgentTokenReq{MeetingID: "100200300", UserID: "former_member", Role: "translator", SourceLanguage: "en", TargetLanguage: "zh"}); err == nil {
+		t.Fatal("historical member acquired an agent token")
+	}
 
 	// 1. Any active member can claim when no agent is online.
 	resp, err := srv.RequestAgentToken(ctx, &agentrpc.RequestAgentTokenReq{

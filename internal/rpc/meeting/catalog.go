@@ -31,7 +31,7 @@ func (s *meetingServer) getHostedInProgressMeetings(ctx context.Context, userID 
 	var details []*pbmeeting.MeetingInfoSetting
 	for _, room := range rooms {
 		if room == nil || room.Name == "" {
-			return nil, servererrs.ErrInternalServer.WrapMsg("current meeting ownership is unavailable")
+			continue
 		}
 		metadata := &pbmeeting.MeetingMetadata{}
 		metadataErr := json.Unmarshal([]byte(room.Metadata), metadata)
@@ -39,23 +39,8 @@ func (s *meetingServer) getHostedInProgressMeetings(ctx context.Context, userID 
 			metadataErr = validateCatalogMetadata(room.Name, metadata)
 		}
 		if metadataErr != nil {
-			// A shared LiveKit instance can contain rooms from other products.
-			// Only malformed rooms need this extra lookup. An existing ongoing
-			// business meeting with unknown ownership must fail closed.
-			info, err := s.meetingStorageHandler.TakeCatalog(ctx, room.Name)
-			if err != nil {
-				if errs.ErrRecordNotFound.Is(err) {
-					continue
-				}
-				return nil, errs.WrapMsg(err, "check meeting catalog record failed")
-			}
-			if info == nil || info.MeetingID != room.Name {
-				return nil, servererrs.ErrInternalServer.WrapMsg("invalid meeting catalog record")
-			}
-			if info.Status != constant.InProgress {
-				continue
-			}
-			return nil, servererrs.ErrInternalServer.WrapMsg("current meeting ownership is unavailable")
+			// Unknown ownership grants no visibility for this room.
+			continue
 		}
 		if metadata.Detail.Info.CreatorDefinedMeeting.HostUserID != userID {
 			continue

@@ -6,6 +6,7 @@ import (
 )
 
 type LiveKit struct {
+	admission  *signalAdmission
 	roomClient *lksdk.RoomServiceClient
 	index      uint64
 	conf       *config.RTC

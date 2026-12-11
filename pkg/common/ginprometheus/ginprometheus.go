@@ -256,9 +256,23 @@ func (p *Prometheus) sendMetricsToPushGateway(metrics []byte) {
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Println("Error sending to push gateway error:", err.Error())
+		return
 	}
 
 	resp.Body.Close()
+}
+
+// NewMetricsServer constructs an HTTP server that exposes the Prometheus scrape endpoint.
+func (p *Prometheus) NewMetricsServer(addr string) *http.Server {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.GET(p.MetricsPath, prometheusHandler())
+	return &http.Server{
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 func (p *Prometheus) startPushTicker() {

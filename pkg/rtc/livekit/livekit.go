@@ -3,16 +3,15 @@ package livekit
 import (
 	"context"
 	"encoding/json"
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
-	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	"github.com/openimsdk/openmeeting-server/pkg/rtc"
 	"github.com/openimsdk/protocol/openmeeting/meeting"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
-	"github.com/openimsdk/tools/mcontext"
 	"github.com/twitchtv/twirp"
 	"google.golang.org/protobuf/proto"
 	"strings"
@@ -20,7 +19,9 @@ import (
 	"time"
 )
 
-func NewLiveKit(conf *config.RTC) rtc.MeetingRtc {
+func NewLiveKit(conf *config.RTC) rtc.MeetingRtc { return newLiveKit(conf) }
+
+func newLiveKit(conf *config.RTC) *LiveKit {
 	return &LiveKit{
 		index:      0,
 		conf:       conf,
@@ -28,76 +29,55 @@ func NewLiveKit(conf *config.RTC) rtc.MeetingRtc {
 	}
 }
 
-func (x *LiveKit) GetJoinToken(ctx context.Context, roomID, identity string, metadata *meeting.ParticipantMetaData, isListener bool) (string, string, error) {
-	log.ZDebug(ctx, "getJoinToken", "roomID", roomID, "identity", identity)
-	canPublish := true
-	canSubscribe := true
-	canPublishData := true
-	// get key and secret from yaml configuration
-	at := auth.NewAccessToken(x.conf.ApiKey, x.conf.ApiSecret)
-	grant := &auth.VideoGrant{
-		RoomJoin:       true,
-		Room:           roomID,
-		CanPublish:     &canPublish,
-		CanSubscribe:   &canSubscribe,
-		CanPublishData: &canPublishData,
+func (x *LiveKit) joinTokenTTL() time.Duration {
+	if x != nil && x.conf != nil && x.conf.JoinTokenExpireSeconds > 0 {
+		return time.Duration(x.conf.JoinTokenExpireSeconds) * time.Second
 	}
-	if isListener {
-		grant.Hidden = true
-	}
-
-	if metadata != nil {
-		bytes, err := json.Marshal(metadata)
-		if err != nil {
-			log.ZError(ctx, "json.Marshal failed", err)
-			return "", "", errs.WrapMsg(err, "json marshall failed")
-		}
-		// generates jwt of the participant
-		at.AddGrant(grant).
-			SetIdentity(identity).
-			SetName("participant-name").
-			SetValidFor(time.Hour).SetMetadata(string(bytes))
-		jwt, err := at.ToJWT()
-		if err != nil {
-			return "", "", errs.WrapMsg(err, "at.ToJWT failed")
-		}
-		log.ZDebug(ctx, "getJoinToken issued", "roomID", roomID, "identity", identity)
-		return jwt, x.getLiveURL(), nil
-	}
-	// generate jwt of the room
-	at.AddGrant(grant).
-		SetIdentity(identity).
-		SetName("participant-name").
-		SetValidFor(time.Hour)
-	jwt, err := at.ToJWT()
-	if err != nil {
-		return "", "", errs.WrapMsg(err, "at.ToJWT failed")
-	}
-	log.ZDebug(ctx, "getJoinToken issued", "roomID", roomID, "identity", identity)
-	return jwt, x.getLiveURL(), nil
+	return 6 * time.Hour
 }
 
-func (x *LiveKit) CreateRoom(ctx context.Context, meetingID, identify string, roomMetaData *meeting.MeetingMetadata, participantMetaData *meeting.ParticipantMetaData, userRpc *rpcclient.User) (sID, token, liveUrl string, err error) {
-	return x.createRoom(ctx, meetingID, identify, roomMetaData, participantMetaData, userRpc, func(room *livekit.Room) *lksdk.RoomCallback {
-		cb := NewRTC(meetingID, x)
-		callback := rtc.NewRoomCallback(
-			mcontext.NewCtx("room_callback_"+mcontext.GetOperationID(ctx)), meetingID, room.Sid, cb, userRpc)
-		return &lksdk.RoomCallback{
-			ParticipantCallback: lksdk.ParticipantCallback{
-				OnDataReceived: func(data []byte, rp *lksdk.RemoteParticipant) {
-					log.ZDebug(ctx, "data received:", "data:", string(data))
-				},
-			},
-			OnRoomMetadataChanged: func(metadata string) {
-				log.ZDebug(ctx, "meta data change", "metaData:", metadata)
-			},
-			OnParticipantConnected:    callback.OnParticipantConnected,
-			OnParticipantDisconnected: callback.OnParticipantDisconnected,
-			OnDisconnected:            callback.OnDisconnected,
-			OnReconnected:             callback.OnReconnected,
-			OnReconnecting:            callback.OnReconnecting,
+func (x *LiveKit) emptyTimeoutSeconds() uint32 {
+	if x != nil && x.conf != nil && x.conf.EmptyTimeoutSeconds > 0 {
+		return x.conf.EmptyTimeoutSeconds
+	}
+	return 300
+}
+
+func (x *LiveKit) GetJoinToken(ctx context.Context, roomID, identity string, metadata *meeting.ParticipantMetaData, isListener bool) (string, string, error) {
+	return x.getJoinToken(ctx, roomID, identity, metadata, isListener, nil)
+}
+
+func (x *LiveKit) getJoinToken(ctx context.Context, roomID, identity string, metadata *meeting.ParticipantMetaData, isListener bool, invitedVersion *string) (string, string, error) {
+	generation, err := x.admissionGeneration(ctx, roomID, identity, invitedVersion, false)
+	if err != nil {
+		return "", "", err
+	}
+	allow, deny := true, false
+	grant := &auth.VideoGrant{Room: roomID, RoomJoin: true, CanPublish: &allow, CanSubscribe: &allow, CanPublishData: &allow, CanUpdateOwnMetadata: &deny, Hidden: isListener}
+	name := "participant-name"
+	var meta []byte
+	if metadata != nil {
+		meta, err = json.Marshal(metadata)
+		if err != nil {
+			return "", "", err
 		}
-	})
+		if metadata.UserInfo != nil && strings.TrimSpace(metadata.UserInfo.Nickname) != "" {
+			name = strings.TrimSpace(metadata.UserInfo.Nickname)
+		}
+	}
+	if generation == "" {
+		signed, err := auth.NewAccessToken(x.conf.ApiKey, x.conf.ApiSecret).AddGrant(grant).
+			SetName(name).SetIdentity(identity).SetMetadata(string(meta)).SetValidFor(x.joinTokenTTL()).ToJWT()
+		return signed, x.getLiveURL(), err
+	}
+	now := time.Now()
+	claims := signalClaims{RegisteredClaims: jwt.RegisteredClaims{Issuer: x.conf.ApiKey, Subject: identity, NotBefore: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(x.joinTokenTTL()))}, Video: grant, Name: name, Metadata: string(meta), Attributes: map[string]string{admissionAttribute: generation}}
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(x.conf.ApiSecret))
+	return signed, x.getLiveURL(), err
+}
+
+func (x *LiveKit) CreateRoom(ctx context.Context, meetingID, identify string, roomMetaData *meeting.MeetingMetadata, participantMetaData *meeting.ParticipantMetaData) (sID, token, liveUrl string, err error) {
+	return x.createRoom(ctx, meetingID, identify, roomMetaData, participantMetaData)
 }
 
 func sanitizeRoomMetadataInput(roomMetaData any) any {
@@ -115,10 +95,10 @@ func sanitizeRoomMetadataInput(roomMetaData any) any {
 	return cloned
 }
 
-func (x *LiveKit) createRoom(ctx context.Context, meetingID, identify string, roomMetaData any, participantMetaData *meeting.ParticipantMetaData, userRpc *rpcclient.User, callback func(room *livekit.Room) *lksdk.RoomCallback) (sID, token, liveUrl string, err error) {
+func (x *LiveKit) createRoom(ctx context.Context, meetingID, identify string, roomMetaData any, participantMetaData *meeting.ParticipantMetaData) (sID, token, liveUrl string, err error) {
 	req := &livekit.CreateRoomRequest{
 		Name:            meetingID,
-		EmptyTimeout:    86400,
+		EmptyTimeout:    x.emptyTimeoutSeconds(),
 		MaxParticipants: 10000,
 	}
 	if roomMetaData != nil {
@@ -136,13 +116,17 @@ func (x *LiveKit) createRoom(ctx context.Context, meetingID, identify string, ro
 	}
 	token, liveUrl, err = x.GetJoinToken(ctx, meetingID, identify, participantMetaData, false)
 	if err != nil {
-		return "", "", "", errs.WrapMsg(err, "get join token failed, meetingID:", meetingID)
+		// The creator can now distinguish an uncreated room from a partial creation.
+		return room.Sid, "", "", errs.WrapMsg(err, "get join token failed, meetingID:", meetingID)
 	}
 
 	return room.Sid, token, liveUrl, nil
 }
 
 func (x *LiveKit) getLiveURL() string {
+	if x == nil || x.conf == nil || len(x.conf.URL) == 0 {
+		return ""
+	}
 	if len(x.conf.URL) == 1 {
 		return x.conf.URL[0]
 	}
@@ -326,6 +310,9 @@ func (x *LiveKit) SendRoomData(ctx context.Context, roomID string, userIDList *[
 func (x *LiveKit) ListParticipants(ctx context.Context, roomID string) ([]*livekit.ParticipantInfo, error) {
 	respListParticipants, err := x.roomClient.ListParticipants(ctx, &livekit.ListParticipantsRequest{Room: roomID})
 	if err != nil {
+		if x.IsNotFound(err) {
+			return nil, errs.ErrRecordNotFound.WrapMsg("room not found", "roomID", roomID)
+		}
 		return nil, errs.WrapMsg(err, "list participants failed")
 	}
 	return respListParticipants.GetParticipants(), nil

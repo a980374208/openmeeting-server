@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
+	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/system/program"
@@ -22,6 +23,14 @@ func NewContactDirectoryClient(discov discovery.SvcDiscoveryRegistry, rpcRegiste
 		program.ExitWithError(err)
 	}
 	return contactrpc.NewContactDirectoryServiceClient(conn)
+}
+
+func NewSessionAuthClient(discov discovery.SvcDiscoveryRegistry, rpcRegisterName string) sessionrpc.SessionAuthServiceClient {
+	conn, err := discov.GetConn(context.Background(), rpcRegisterName)
+	if err != nil {
+		program.ExitWithError(err)
+	}
+	return sessionrpc.NewSessionAuthServiceClient(conn)
 }
 
 func NewMeeting(discov discovery.SvcDiscoveryRegistry, rpcRegisterName string) User {

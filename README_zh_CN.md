@@ -66,11 +66,22 @@ docker ps
 
 #### 3. 设置外部IP
 ```bash
-Modify the `url` in `config/live.yml` to `ws://external_IP:17880` or a domain name.
+将 `config/livekit.yml` 的 `url` 设置为公开信令网关，例如终止 TLS 后的 `wss://meeting.example.com`。
 Modify the `node_ip` 在 `components/livekit/config/livekit.yml` rtc中 to `external_IP`.
 ```
 
-#### 4. 初始化
+会议 RPC 进程监听 `signalListen`，默认公开端口为 17880。Compose 仅将原始 LiveKit 信令和 RoomService 发布到本机回环 17883，后端通过 `innerURL` 使用该端口。客户端网络须无法访问原始信令端口，反代也只转发到网关。媒体 TCP/UDP 端口继续按原配置开放。OpenMeeting 签发和 SFU 续签使用同一 LiveKit 密钥，各网关使用同一持久化 Redis，并防止准入键被淘汰。切换时全部公开信令路由应一并切到网关。旧版无准入代号的票据需向 OpenMeeting 重新申领。准入记录的有效期为 30 天。使用 Docker Engine 28 或更新版本，或以容器网络防火墙落实同等隔离。部署后从客户端网络验证原始信令端口不可达。
+
+
+#### 4. 配置私有 JWT 签名密钥
+`config/openmeeting-api.yml`、`config/openmeeting-rpc-user.yml` 与 `config/openmeeting-admin-api.yml` 中的默认示例密钥已清空为 `""`。本地启动或部署前，必须注入**不少于 32 字节**的随机私有签名密钥（例如使用 `openssl rand -hex 32` 生成），否则服务将在启动校验阶段拒绝启动：
+
+- `config/openmeeting-api.yml`（`token.secret` 或 `secret`）与 `config/openmeeting-rpc-user.yml`（`token.secret`）：两者需配置**一致**的签名密钥，以确保用户 RPC 签发的 Access Token 能在 API 网关正常验签；密钥轮换期间可同步配置 `token.previousSecrets` 平滑过渡。
+- `config/openmeeting-admin-api.yml`（`secret`）：用于管理台管理员令牌签发与校验，建议独立设置，勿与普通用户密钥混用。
+
+请勿将生产环境私有密钥提交至版本库。
+
+#### 5. 初始化
 第一次编译前，linux/mac平台下执行：
 ```bash
 bash bootstrap.sh
@@ -81,7 +92,7 @@ windows执行
 bootstrap.bat
 ```
 
-#### 5. 编译以及运行
+#### 6. 编译以及运行
 ```bash
 mage && mage start
 ```

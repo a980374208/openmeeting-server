@@ -1,5 +1,5 @@
 expire: 1
-secret: "sdASD@#(231"
+secret: "" # Configure a private signing secret of at least 32 bytes.
 # Organization founders (accounts or userIDs) designated ONLY on the server host.
 # Can also be supplemented via environment variable OPENMEETING_ORG_FOUNDERS (comma-separated).
 # Example: orgFounders: [ "10000" ]

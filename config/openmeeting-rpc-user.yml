@@ -8,7 +8,19 @@ rpc:
 
 token:
   expire: 1
-  secret: "sdASD@#(231"
+  secret: "" # Configure a private signing secret of at least 32 bytes.
+  previousSecrets: []
+  accessExpireSeconds: 7200
+  legacyAccessExpireSeconds: 86400
+  refreshExpireDays: 30
+  maxSessionLifetimeDays: 180
+  refreshGraceSeconds: 60
+  accessVersionGraceSeconds: 30
+  allowLegacyToken: true
+  maxActiveSessions:
+    desktop: 1
+    mobile: 1
+    web: 2
 
 prometheus:
   # Whether to enable prometheus

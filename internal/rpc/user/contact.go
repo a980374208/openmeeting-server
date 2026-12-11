@@ -112,13 +112,13 @@ func (v profileView) project(u *model.User, accepted, discovery bool, shared boo
 
 // Use authoritative member links for the shared-department exception. A profile
 // can lag a directory update, so primary_dept_ids alone must not grant access.
-func (s *userServer) visibleProfile(ctx context.Context, v profileView, u *model.User, accepted, discovery bool) (contactrpc.UserProfileDTO, error) {
+func (v profileView) needsSharedCheck(accepted bool) bool {
+	return len(v.own) > 0 && ((v.restricted && !accepted) || !v.showWork)
+}
+
+func (v profileView) projectWithDepts(u *model.User, links []*model.UserDepartmentMember, accepted, discovery bool) contactrpc.UserProfileDTO {
 	shared := false
-	if u != nil && u.UserID != v.viewer && len(v.own) > 0 && (v.restricted && !accepted || !v.showWork) {
-		links, err := s.contactDB.ListUserDepartments(ctx, u.UserID)
-		if err != nil {
-			return contactrpc.UserProfileDTO{}, err
-		}
+	if u != nil && u.UserID != v.viewer && v.needsSharedCheck(accepted) {
 		for _, link := range links {
 			if _, ok := v.own[link.DeptID]; ok {
 				shared = true
@@ -126,7 +126,40 @@ func (s *userServer) visibleProfile(ctx context.Context, v profileView, u *model
 			}
 		}
 	}
-	return v.project(u, accepted, discovery, shared), nil
+	return v.project(u, accepted, discovery, shared)
+}
+
+func (s *userServer) preloadUserDepts(ctx context.Context, v profileView, userIDs []string) (map[string][]*model.UserDepartmentMember, error) {
+	if len(userIDs) == 0 || len(v.own) == 0 {
+		return nil, nil
+	}
+	dedup := make([]string, 0, len(userIDs))
+	seen := make(map[string]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		if id == "" || id == v.viewer {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		dedup = append(dedup, id)
+	}
+	if len(dedup) == 0 {
+		return nil, nil
+	}
+	return s.contactDB.ListUsersDepartments(ctx, dedup)
+}
+
+func (s *userServer) visibleProfile(ctx context.Context, v profileView, u *model.User, accepted, discovery bool) (contactrpc.UserProfileDTO, error) {
+	if u != nil && u.UserID != v.viewer && v.needsSharedCheck(accepted) {
+		links, err := s.contactDB.ListUserDepartments(ctx, u.UserID)
+		if err != nil {
+			return contactrpc.UserProfileDTO{}, err
+		}
+		return v.projectWithDepts(u, links, accepted, discovery), nil
+	}
+	return v.project(u, accepted, discovery, false), nil
 }
 
 func toRelationDTO(rel *model.ContactRelation, profile *contactrpc.UserProfileDTO) contactrpc.ContactRelationDTO {
@@ -386,15 +419,25 @@ func (s *userServer) SearchDirectory(ctx context.Context, req *contactrpc.Search
 	if err != nil {
 		return nil, err
 	}
+	needDeptIDs := make([]string, 0, len(users))
+	for _, u := range users {
+		_, isAccepted := acceptedSet[u.UserID]
+		accepted := scope == "contacts" || ((scope == "all" || scope == "exact") && isAccepted)
+		if view.needsSharedCheck(accepted) {
+			needDeptIDs = append(needDeptIDs, u.UserID)
+		}
+	}
+	deptMap, err := s.preloadUserDepts(ctx, view, needDeptIDs)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]contactrpc.UserProfileDTO, 0, len(users))
 	seen := make(map[string]struct{}, len(users))
 	for _, u := range users {
 		seen[u.UserID] = struct{}{}
-		p, err := profile(u)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
+		_, isAccepted := acceptedSet[u.UserID]
+		accepted := scope == "contacts" || ((scope == "all" || scope == "exact") && isAccepted)
+		out = append(out, view.projectWithDepts(u, deptMap[u.UserID], accepted, true))
 	}
 	// If scope=="all" and keyword looks like an exact identifier not yet matched, append exact lookup.
 	if scope == "all" && keyword != "" && req.DeptID == "" && req.Offset == 0 {
@@ -644,21 +687,26 @@ func (s *userServer) GetDeptMembers(ctx context.Context, req *contactrpc.GetDept
 	for _, u := range users {
 		userMap[u.UserID] = u
 	}
+	_, shared := view.own[deptID]
+	var deptMap map[string][]*model.UserDepartmentMember
+	if !shared && !view.showWork && len(view.own) > 0 {
+		// Colleagues listed in another department may also share one with the viewer.
+		deptMap, err = s.preloadUserDepts(ctx, view, ids)
+		if err != nil {
+			return nil, err
+		}
+	}
 	out := make([]contactrpc.DeptMemberDTO, 0, len(members))
 	for _, m := range members {
 		u := userMap[m.UserID]
 		if u == nil || u.Status == model.UserStatusDisabled {
 			continue
 		}
-		// This row already proves membership in the requested department.
-		_, shared := view.own[deptID]
-		profile := view.project(u, false, true, shared)
+		var profile contactrpc.UserProfileDTO
 		if !shared && !view.showWork && len(view.own) > 0 {
-			// A colleague listed in another department may also share one with the viewer.
-			profile, err = s.visibleProfile(ctx, view, u, false, true)
-			if err != nil {
-				return nil, err
-			}
+			profile = view.projectWithDepts(u, deptMap[u.UserID], false, true)
+		} else {
+			profile = view.project(u, false, true, shared)
 		}
 		out = append(out, contactrpc.DeptMemberDTO{
 			DeptID:    m.DeptID,
@@ -714,14 +762,21 @@ func (s *userServer) SyncContactSnapshot(ctx context.Context, req *contactrpc.Sy
 	if err != nil {
 		return nil, err
 	}
+	needDeptIDs := make([]string, 0, len(rels))
+	for _, r := range rels {
+		if u := userMap[r.TargetUserID]; u != nil && view.needsSharedCheck(acceptedRelation(r)) {
+			needDeptIDs = append(needDeptIDs, u.UserID)
+		}
+	}
+	deptMap, err := s.preloadUserDepts(ctx, view, needDeptIDs)
+	if err != nil {
+		return nil, err
+	}
 	contactDTOs := make([]contactrpc.ContactRelationDTO, 0, len(rels))
 	for _, r := range rels {
 		var prof *contactrpc.UserProfileDTO
 		if u := userMap[r.TargetUserID]; u != nil {
-			p, err := s.visibleProfile(ctx, view, u, acceptedRelation(r), false)
-			if err != nil {
-				return nil, err
-			}
+			p := view.projectWithDepts(u, deptMap[u.UserID], acceptedRelation(r), false)
 			prof = &p
 		}
 		contactDTOs = append(contactDTOs, toRelationDTO(r, prof))
@@ -1116,12 +1171,19 @@ func (s *userServer) ListContactRequests(ctx context.Context, req *contactrpc.Li
 			acceptedPeers[r.TargetUserID] = true
 		}
 	}
+	needDeptIDs := make([]string, 0, len(userMap))
+	for id := range userMap {
+		if view.needsSharedCheck(acceptedPeers[id]) {
+			needDeptIDs = append(needDeptIDs, id)
+		}
+	}
+	deptMap, err := s.preloadUserDepts(ctx, view, needDeptIDs)
+	if err != nil {
+		return nil, err
+	}
 	profiles := make(map[string]*contactrpc.UserProfileDTO, len(userMap))
 	for id, u := range userMap {
-		p, err := s.visibleProfile(ctx, view, u, acceptedPeers[id], false)
-		if err != nil {
-			return nil, err
-		}
+		p := view.projectWithDepts(u, deptMap[id], acceptedPeers[id], false)
 		profiles[id] = &p
 	}
 	out := make([]contactrpc.ContactRequestDTO, 0, len(records))
@@ -1147,12 +1209,19 @@ func (s *userServer) CheckBlocked(ctx context.Context, req *contactrpc.CheckBloc
 }
 
 func (s *userServer) contactProfiles(ctx context.Context, view profileView, users map[string]*model.User, accepted bool) (map[string]*contactrpc.UserProfileDTO, error) {
+	needDeptIDs := make([]string, 0, len(users))
+	if view.needsSharedCheck(accepted) {
+		for id := range users {
+			needDeptIDs = append(needDeptIDs, id)
+		}
+	}
+	deptMap, err := s.preloadUserDepts(ctx, view, needDeptIDs)
+	if err != nil {
+		return nil, err
+	}
 	profiles := make(map[string]*contactrpc.UserProfileDTO, len(users))
 	for id, u := range users {
-		p, err := s.visibleProfile(ctx, view, u, accepted, false)
-		if err != nil {
-			return nil, err
-		}
+		p := view.projectWithDepts(u, deptMap[id], accepted, false)
 		profiles[id] = &p
 	}
 	return profiles, nil

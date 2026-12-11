@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
@@ -18,6 +19,8 @@ type visibilityStubContactDB struct {
 	empRecords                    []*model.OrgEmployeeRecord
 	version                       int64
 	memberVisibility              string
+	singleDeptCalls               int
+	batchDeptCalls                int
 }
 
 func (s *visibilityStubContactDB) ListDepartments(_ context.Context) ([]*model.OrgDepartment, int64, error) {
@@ -53,10 +56,25 @@ func (s *visibilityStubContactDB) ListAllDepartmentMembers(_ context.Context) ([
 	return s.members, nil
 }
 func (s *visibilityStubContactDB) ListUserDepartments(_ context.Context, userID string) ([]*model.UserDepartmentMember, error) {
+	s.singleDeptCalls++
 	var out []*model.UserDepartmentMember
 	for _, m := range s.members {
 		if m.UserID == userID {
 			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+func (s *visibilityStubContactDB) ListUsersDepartments(_ context.Context, userIDs []string) (map[string][]*model.UserDepartmentMember, error) {
+	s.batchDeptCalls++
+	set := make(map[string]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		set[id] = struct{}{}
+	}
+	out := make(map[string][]*model.UserDepartmentMember, len(userIDs))
+	for _, m := range s.members {
+		if _, ok := set[m.UserID]; ok {
+			out[m.UserID] = append(out[m.UserID], m)
 		}
 	}
 	return out, nil
@@ -118,9 +136,6 @@ func (s *visibilityStubContactDB) ListUserEmployeeRecords(_ context.Context, use
 }
 func (s *visibilityStubContactDB) ListAllEmployeeRecords(_ context.Context) ([]*model.OrgEmployeeRecord, error) {
 	return s.empRecords, nil
-}
-func (s *visibilityStubContactDB) AreInSameOrgDirectory(_ context.Context, _, _ string) (bool, error) {
-	return false, nil
 }
 func (s *visibilityStubContactDB) ListRelations(_ context.Context, _ string, _ int64) ([]*model.ContactRelation, error) {
 	return nil, nil
@@ -269,6 +284,15 @@ func (s *profileStubUserCtrl) SearchByPrefix(_ context.Context, _, _ string, _ [
 }
 func (s *profileStubUserCtrl) ListAll(_ context.Context, _ string, _, _ int64) ([]*model.User, int64, error) {
 	return nil, 0, nil
+}
+func (s *profileStubUserCtrl) StoreTokenWithTTL(_ context.Context, _, _ string, _ time.Duration) error {
+	return nil
+}
+func (s *profileStubUserCtrl) IncrementAuthEpoch(_ context.Context, _, _ string) (int64, error) {
+	return 0, nil
+}
+func (s *profileStubUserCtrl) UpdateStatusAndBumpEpoch(_ context.Context, _, _ string, _ int32) (int64, error) {
+	return 0, nil
 }
 
 func TestOrgHistorySelfOnlyAndProfileSelfEdit(t *testing.T) {
@@ -836,9 +860,15 @@ func TestRestrictedSearchIncludesAcceptedFriendsAndGuardsBlockOnly(t *testing.T)
 
 	// 3. ListContactRequests exposes Email/Phone for accepted friend (still hiding cross-dept work details),
 	//    and hides Email/Phone for pending non-friend request.
+	db.singleDeptCalls = 0
+	db.batchDeptCalls = 0
 	reqResp, err := srv.ListContactRequests(ctx, &contactrpc.ListContactRequestsReq{UserID: "me"})
 	if err != nil {
 		t.Fatalf("ListContactRequests failed: %v", err)
+	}
+	// singleDeptCalls==1 is only viewer's own profileView lookup; all target profiles come from 1 batched ListUsersDepartments call.
+	if db.singleDeptCalls != 1 || db.batchDeptCalls != 1 {
+		t.Fatalf("expected 1 viewer lookup + 1 batched ListUsersDepartments call without per-item N+1 queries, got single=%d batch=%d", db.singleDeptCalls, db.batchDeptCalls)
 	}
 	if len(reqResp.Requests) != 2 || reqResp.PendingCount != 1 {
 		t.Fatalf("unexpected requests list: %+v", reqResp)

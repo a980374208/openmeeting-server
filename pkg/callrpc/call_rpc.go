@@ -44,6 +44,9 @@ type LiveKitCredentials struct {
 }
 
 type CallSessionDTO struct {
+	AdmissionVersion string `json:"admissionVersion,omitempty"`
+	KeyOffer         string `json:"keyOffer,omitempty"`
+	KeyRoomSID       string `json:"keyRoomSID,omitempty"`
 	CallID           string `json:"callID"`
 	Mode             string `json:"mode"`      // "direct" | "meeting_invite"
 	MediaType        string `json:"mediaType"` // "audio" | "video"
@@ -61,6 +64,8 @@ type CallSessionDTO struct {
 }
 
 type StartCallReq struct {
+	KeyOffer     string `json:"keyOffer,omitempty"`
+	KeyRoomSID   string `json:"keyRoomSID,omitempty"`
 	CallerUserID string `json:"callerUserID"`
 	CalleeUserID string `json:"calleeUserID"`
 	Mode         string `json:"mode,omitempty"`      // default "direct"
@@ -76,11 +81,21 @@ type StartCallResp struct {
 type AcceptCallReq struct {
 	CallID       string `json:"callID"`
 	CalleeUserID string `json:"calleeUserID"`
+	KeyStep      string `json:"keyStep,omitempty"`
+	KeyMessage   string `json:"keyMessage,omitempty"`
+	KeyProof     string `json:"keyProof,omitempty"`
 }
 
 type AcceptCallResp struct {
-	Session CallSessionDTO     `json:"session"`
-	LiveKit LiveKitCredentials `json:"liveKit"`
+	Session  CallSessionDTO      `json:"session"`
+	LiveKit  *LiveKitCredentials `json:"liveKit,omitempty"`
+	KeyState *InviteKeyState     `json:"keyState,omitempty"`
+}
+
+type InviteKeyState struct {
+	Step    string `json:"step"`
+	Message string `json:"message,omitempty"`
+	Proof   string `json:"proof,omitempty"`
 }
 
 type RejectCallReq struct {
@@ -135,9 +150,12 @@ type GetMeetingInviteesBatchResp struct {
 }
 
 type LiveKitWebhookEventReq struct {
+	EventID             string `json:"eventID,omitempty"`
+	CreatedAt           int64  `json:"createdAt,omitempty"`
 	Event               string `json:"event"` // participant_joined | participant_left | room_finished
 	RoomName            string `json:"roomName"`
 	ParticipantIdentity string `json:"participantIdentity,omitempty"`
+	ParticipantKind     string `json:"participantKind,omitempty"`
 }
 
 type LiveKitWebhookEventResp struct {

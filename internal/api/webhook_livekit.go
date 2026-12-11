@@ -40,13 +40,16 @@ func (w *LiveKitWebhookApi) HandleWebhook(c *gin.Context) {
 		return
 	}
 	req := &callrpc.LiveKitWebhookEventReq{
-		Event: event.GetEvent(),
+		EventID:   event.GetId(),
+		CreatedAt: event.GetCreatedAt(),
+		Event:     event.GetEvent(),
 	}
 	if event.GetRoom() != nil {
 		req.RoomName = event.GetRoom().GetName()
 	}
 	if event.GetParticipant() != nil {
 		req.ParticipantIdentity = event.GetParticipant().GetIdentity()
+		req.ParticipantKind = event.GetParticipant().GetKind().String()
 	}
 	if w.callClient != nil {
 		if _, err := w.callClient.HandleLiveKitWebhookEvent(c, req); err != nil {

@@ -2,18 +2,22 @@ package meeting
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	lklivekit "github.com/livekit/protocol/livekit"
 	"github.com/openimsdk/openmeeting-server/pkg/callrpc"
+	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
+	"github.com/openimsdk/openmeeting-server/pkg/events"
 	"github.com/openimsdk/openmeeting-server/pkg/rpcclient"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/errs"
+	goredis "github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 )
 
@@ -42,6 +46,9 @@ func (f *fakeCallMeetingStorage) Update(ctx context.Context, meetingID string, u
 	}
 	if inv, ok := updateData["invitee_user_ids"].([]string); ok {
 		m.InviteeUserIDs = inv
+	}
+	if st, ok := updateData["status"].(string); ok {
+		m.Status = st
 	}
 	return nil
 }
@@ -96,6 +103,9 @@ type fakeCallRtc struct {
 	fakeMeetingRtc
 	createRoomCount int
 	rooms           []*lklivekit.Room
+	closedRooms     []string
+	joinTokenErr    error
+	creatorTokenErr error
 }
 
 func (f *fakeCallRtc) GetAllRooms(ctx context.Context) ([]*lklivekit.Room, error) {
@@ -108,12 +118,22 @@ func (f *fakeCallRtc) GetParticipantUserIDs(ctx context.Context, roomID string) 
 	}
 	return out, nil
 }
-func (f *fakeCallRtc) CreateRoom(ctx context.Context, roomID, identify string, roomMetaData *pbmeeting.MeetingMetadata, participantMetaData *pbmeeting.ParticipantMetaData, userRpc *rpcclient.User) (string, string, string, error) {
+func (f *fakeCallRtc) CreateRoom(ctx context.Context, roomID, identify string, roomMetaData *pbmeeting.MeetingMetadata, participantMetaData *pbmeeting.ParticipantMetaData) (string, string, string, error) {
 	f.createRoomCount++
+	if f.creatorTokenErr != nil {
+		return "RM_" + roomID, "", "", f.creatorTokenErr
+	}
 	return "RM_" + roomID, "tok_caller_" + identify, "wss://lk.test", nil
 }
 func (f *fakeCallRtc) GetJoinToken(ctx context.Context, roomID, identity string, metadata *pbmeeting.ParticipantMetaData, isListener bool) (string, string, error) {
+	if f.joinTokenErr != nil {
+		return "", "", f.joinTokenErr
+	}
 	return "tok_" + identity, "wss://lk.test", nil
+}
+func (f *fakeCallRtc) CloseRoom(ctx context.Context, roomID string) error {
+	f.closedRooms = append(f.closedRooms, roomID)
+	return nil
 }
 func (f *fakeCallRtc) UpdateMetaData(ctx context.Context, updateData *pbmeeting.MeetingMetadata) error {
 	return nil
@@ -123,7 +143,6 @@ func resetMemCalls() {
 	testMemCalls.mu.Lock()
 	testMemCalls.sessions = make(map[string]callrpc.CallSessionDTO)
 	testMemCalls.active = make(map[string]string)
-	testMemCalls.tickets = make(map[string]time.Time)
 	testMemCalls.mu.Unlock()
 }
 
@@ -209,5 +228,160 @@ func TestDirectCallLazyRoomCreationAndGlare(t *testing.T) {
 		CallerUserID: "u_alice",
 	}); err == nil {
 		t.Fatalf("expected error canceling already accepted call")
+	}
+}
+
+func TestAcceptCallCompensation_DirectClosesRoomAndInvitePreservesExistingRoom(t *testing.T) {
+	resetMemCalls()
+	ctx := context.Background()
+	store := &fakeCallMeetingStorage{meetings: make(map[string]*model.MeetingInfo)}
+	rtcFake := &fakeCallRtc{joinTokenErr: errors.New("livekit sign error")}
+	userFinder := &fakeCallUserFinder{
+		users: map[string]*pbuser.UserInfo{
+			"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+			"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+		},
+	}
+	srv := &meetingServer{
+		meetingStorageHandler: store,
+		meetingRtc:            rtcFake,
+		userRpc:               rpcclient.NewUser(userFinder),
+	}
+	t.Run("creator ticket fails after LiveKit creates the room", func(t *testing.T) {
+		rtcFake.creatorTokenErr = errors.New("creator token failed")
+		start, err := srv.StartCall(ctx, &callrpc.StartCallReq{CallerUserID: "u_alice", CalleeUserID: "u_bob"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := srv.AcceptCall(ctx, &callrpc.AcceptCallReq{CallID: start.Session.CallID, CalleeUserID: "u_bob"}); !errors.Is(err, rtcFake.creatorTokenErr) || resp != nil {
+			t.Fatalf("partial creation must return the original error without credentials: %v", err)
+		}
+		if len(rtcFake.closedRooms) != 1 || rtcFake.closedRooms[0] != "900000001" || len(store.meetings) != 0 {
+			t.Fatalf("partially created room must be closed before any meeting is saved, closed=%v", rtcFake.closedRooms)
+		}
+		failed, err := srv.getCallSession(ctx, start.Session.CallID)
+		if err != nil || failed.State != callrpc.CallStateCancelled {
+			t.Fatalf("partial creation must persist cancelled: %+v, %v", failed, err)
+		}
+		rtcFake.creatorTokenErr = nil
+		rtcFake.closedRooms = nil
+	})
+
+	// 1. Direct call: CreateRoom succeeds, GetJoinToken fails -> closes new direct room & marks Completed.
+	startDirect, err := srv.StartCall(ctx, &callrpc.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         callrpc.CallModeDirect,
+	})
+	if err != nil {
+		t.Fatalf("StartCall direct failed: %v", err)
+	}
+	if _, err := srv.AcceptCall(ctx, &callrpc.AcceptCallReq{
+		CallID:       startDirect.Session.CallID,
+		CalleeUserID: "u_bob",
+	}); err == nil {
+		t.Fatalf("expected AcceptCall failure when GetJoinToken errors")
+	}
+	if len(rtcFake.closedRooms) != 1 || rtcFake.closedRooms[0] != "900000001" {
+		t.Fatalf("expected newly created direct room closed on failure, got %v", rtcFake.closedRooms)
+	}
+	if store.meetings["900000001"] == nil || store.meetings["900000001"].Status != constant.Completed {
+		t.Fatalf("expected newly created direct meeting marked Completed, got %+v", store.meetings["900000001"])
+	}
+	failed, err := srv.getCallSession(ctx, startDirect.Session.CallID)
+	if err != nil || failed.State != callrpc.CallStateCancelled {
+		t.Fatalf("direct acceptance failure must persist cancelled, got %+v: %v", failed, err)
+	}
+
+	// 2. Meeting invite: GetJoinToken fails -> MUST NOT close the existing meeting room!
+	rtcFake.closedRooms = nil
+	e2eeOff := false
+	store.meetings["existing_room_1"] = &model.MeetingInfo{
+		MeetingID:    "existing_room_1",
+		Status:       constant.InProgress,
+		E2EERequired: &e2eeOff,
+	}
+	rtcFake.participants = []*lklivekit.ParticipantInfo{{Identity: "u_alice"}}
+	startInvite, err := srv.StartCall(ctx, &callrpc.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         callrpc.CallModeMeetingInvite,
+		MeetingID:    "existing_room_1",
+	})
+	if err != nil {
+		t.Fatalf("StartCall invite failed: %v", err)
+	}
+	if _, err := srv.AcceptCall(ctx, &callrpc.AcceptCallReq{
+		CallID:       startInvite.Session.CallID,
+		CalleeUserID: "u_bob",
+	}); err == nil {
+		t.Fatalf("expected AcceptCall invite failure when GetJoinToken errors")
+	}
+	if len(rtcFake.closedRooms) != 0 {
+		t.Fatalf("meeting_invite failure must NEVER close existing room, closed=%v", rtcFake.closedRooms)
+	}
+	if store.meetings["existing_room_1"].Status != constant.InProgress {
+		t.Fatalf("existing room status altered unexpectedly: %s", store.meetings["existing_room_1"].Status)
+	}
+	failed, err = srv.getCallSession(ctx, startInvite.Session.CallID)
+	if err != nil || failed.State != callrpc.CallStateCancelled {
+		t.Fatalf("invite acceptance failure must persist cancelled, got %+v: %v", failed, err)
+	}
+	rtcFake.joinTokenErr = nil
+	retry, err := srv.StartCall(ctx, &callrpc.StartCallReq{
+		CallerUserID: "u_alice", CalleeUserID: "u_bob", Mode: callrpc.CallModeMeetingInvite, MeetingID: "existing_room_1",
+	})
+	if err != nil || retry.Session.CallID == startInvite.Session.CallID {
+		t.Fatalf("new invitation must remain possible after failure, got %+v: %v", retry, err)
+	}
+	if resp, err := srv.AcceptCall(ctx, &callrpc.AcceptCallReq{CallID: retry.Session.CallID, CalleeUserID: "u_bob"}); err != nil || resp.LiveKit == nil || resp.LiveKit.Token == "" {
+		t.Fatalf("new invitation must issue a ticket: %v", err)
+	}
+}
+
+type webhookStubRedis struct {
+	goredis.UniversalClient
+	kv map[string]string
+}
+
+func (w *webhookStubRedis) Set(_ context.Context, key string, val interface{}, _ time.Duration) *goredis.StatusCmd {
+	return goredis.NewStatusResult("OK", nil)
+}
+
+func TestHandleLiveKitWebhookEvent_AgentFilterDedupAndOrdering(t *testing.T) {
+	ctx := context.Background()
+	srv := &meetingServer{
+		eventHub: events.NewHub(&webhookStubRedis{kv: map[string]string{}}),
+	}
+
+	// 1. Agent identities (lk-agent-, agent-, agent_, bot_, ParticipantInfo_AGENT) are skipped safely.
+	for _, tc := range []callrpc.LiveKitWebhookEventReq{
+		{Event: "participant_joined", RoomName: "r1", ParticipantIdentity: "lk-agent-transcriber"},
+		{Event: "participant_joined", RoomName: "r1", ParticipantIdentity: "agent-123"},
+		{Event: "participant_joined", RoomName: "r1", ParticipantIdentity: "u_custom", ParticipantKind: "AGENT"},
+	} {
+		resp, err := srv.HandleLiveKitWebhookEvent(ctx, &tc)
+		if err != nil || !resp.Handled {
+			t.Fatalf("expected agent webhook ignored cleanly: tc=%+v resp=%+v err=%v", tc, resp, err)
+		}
+	}
+
+	// 2. EventID deduplication & monotonic CreatedAt ordering.
+	if !srv.allowWebhookEvent(ctx, "evt_1", "participant_joined", "r1", "u_1", 100) {
+		t.Fatalf("first event should be allowed")
+	}
+	if srv.allowWebhookEvent(ctx, "evt_1", "participant_joined", "r1", "u_1", 100) {
+		t.Fatalf("duplicate eventID evt_1 must be rejected")
+	}
+	// Same-second join -> left transition is valid.
+	if !srv.allowWebhookEvent(ctx, "evt_2", "participant_left", "r1", "u_1", 100) {
+		t.Fatalf("same-second leave after join should be allowed")
+	}
+	// Stale join arriving after leave at same or older timestamp must be rejected.
+	if srv.allowWebhookEvent(ctx, "evt_3", "participant_joined", "r1", "u_1", 100) {
+		t.Fatalf("stale join in same second after leave must be rejected")
+	}
+	if srv.allowWebhookEvent(ctx, "evt_4", "participant_joined", "r1", "u_1", 99) {
+		t.Fatalf("older timestamp event must be rejected")
 	}
 }

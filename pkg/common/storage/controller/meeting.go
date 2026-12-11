@@ -36,12 +36,12 @@ func NewMeeting(meetingDB database.Meeting, cache cache.Meeting, tx tx.Tx) Meeti
 }
 
 // TakeWithError Get the information of the specified user and return an error if the userID is not found.
-func (u *MeetingStorageManager) TakeWithError(ctx context.Context, meetingID string) (meeting *model.MeetingInfo, err error) {
-	meeting, err = u.cache.GetMeetingByID(ctx, meetingID)
-	if err != nil {
-		return
+func (u *MeetingStorageManager) TakeWithError(ctx context.Context, meetingID string) (*model.MeetingInfo, error) {
+	meeting, err := u.cache.GetMeetingByID(ctx, meetingID)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, errs.ErrRecordNotFound.WrapMsg("meeting record not found")
 	}
-	return
+	return meeting, err
 }
 
 // Create Insert multiple external guarantees that the userID is not repeated and does not exist in the storage.

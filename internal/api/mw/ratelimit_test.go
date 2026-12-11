@@ -3,6 +3,7 @@ package mw
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -56,5 +57,24 @@ func TestIPRateLimiterMiddleware(t *testing.T) {
 	r.ServeHTTP(wReset, reqReset)
 	if wReset.Code != http.StatusOK {
 		t.Fatalf("reset attempt got status %d, want 200", wReset.Code)
+	}
+}
+
+func TestIPRateLimiterCapacityCapFailClosed(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	limiter := NewIPRateLimiter(5, time.Minute)
+	limiter.nowFn = func() time.Time { return now }
+
+	limiter.mu.Lock()
+	for i := 0; i < defaultMaxRateBuckets; i++ {
+		limiter.buckets[strconv.Itoa(i)] = rateBucket{
+			count:   1,
+			resetAt: now.Add(30 * time.Second),
+		}
+	}
+	limiter.mu.Unlock()
+
+	if limiter.Allow("198.51.100.99") {
+		t.Fatalf("expected new IP rejected when active bucket capacity %d is full", defaultMaxRateBuckets)
 	}
 }

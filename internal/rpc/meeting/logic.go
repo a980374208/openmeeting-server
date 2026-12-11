@@ -3,6 +3,11 @@ package meeting
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	lklivekit "github.com/livekit/protocol/livekit"
 	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
@@ -10,7 +15,6 @@ import (
 	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/utils/stringutil"
 	"github.com/openimsdk/tools/utils/timeutil"
-	"time"
 )
 
 const (
@@ -162,13 +166,32 @@ func (s *meetingServer) refreshNonRepeatMeeting(ctx context.Context, info *model
 	}
 	if info.StartTime+info.MeetingDuration < nowTimestamp {
 		updateData["status"] = constant.Completed
-	} else if info.StartTime+info.MeetingDuration < nowTimestamp && info.StartTime > nowTimestamp {
+	} else if info.StartTime <= nowTimestamp && info.StartTime+info.MeetingDuration >= nowTimestamp {
 		if info.Status == constant.InProgress {
 			return updateData
 		}
 		updateData["status"] = constant.InProgress
 	}
 	return updateData
+}
+
+func validCustomRepeat[D ~int32](interval int32, unit string, days []D) bool {
+	if interval < 1 || (unit != constant.UnitTypeDay && unit != constant.UnitTypeWeek && unit != constant.UnitTypeMonth) {
+		return false
+	}
+	for _, d := range days {
+		if d < 0 || d > 6 {
+			return false
+		}
+	}
+	return true
+}
+
+func validRepeatRequest(r *pbmeeting.MeetingRepeatInfo) bool {
+	if r == nil || r.RepeatType != constant.RepeatCustom {
+		return true
+	}
+	return validCustomRepeat(r.Interval, r.UintType, r.RepeatDaysOfWeek)
 }
 
 func (s *meetingServer) IsTodayNeedMeeting(ctx context.Context, info *model.MeetingInfo) bool {
@@ -201,13 +224,16 @@ func (s *meetingServer) IsTodayNeedMeeting(ctx context.Context, info *model.Meet
 		return timeutil.IsWeekday(currentTimestamp)
 
 	case constant.RepeatCustom:
+		if !validCustomRepeat(info.Interval, info.UintType, info.RepeatDayOfWeek) {
+			return false
+		}
 		// customize repeat days
 		if len(info.RepeatDayOfWeek) > 0 {
-			startTime := time.Unix(currentTimestamp, 0)
-			if stringutil.IsContainInt32(int32(startTime.Day()), info.RepeatDayOfWeek) {
-				return true
+			loc, err := time.LoadLocation(info.TimeZone)
+			if err != nil {
+				return false
 			}
-			return false
+			return stringutil.IsContainInt32(int32(time.Unix(currentTimestamp, 0).In(loc).Weekday()), info.RepeatDayOfWeek)
 		}
 		return processIntervalType(ctx, info)
 	default:
@@ -332,7 +358,7 @@ func (s *meetingServer) refreshRepeatMeeting(ctx context.Context, info *model.Me
 	now := s.GetDayTimestamp(nowTimestamp)
 	if startTime+info.MeetingDuration < now {
 		updateData["status"] = constant.Scheduled
-	} else if startTime+info.MeetingDuration < now && startTime > now {
+	} else if startTime <= now && startTime+info.MeetingDuration >= now {
 		if info.Status == constant.InProgress {
 			return updateData
 		}
@@ -363,6 +389,12 @@ func (s *meetingServer) nextMeetingTimestamp(ctx context.Context, info *model.Me
 		return 0
 	}
 
+	if info.ScheduledTime < 0 {
+		return 0
+	}
+	if info.RepeatType == constant.RepeatCustom && !validCustomRepeat(info.Interval, info.UintType, info.RepeatDayOfWeek) {
+		return 0
+	}
 	scheduledTime := time.Unix(info.ScheduledTime, 0).In(loc)
 	now := time.Now().In(loc)
 
@@ -425,12 +457,147 @@ func (s *meetingServer) nextMeetingTimestamp(ctx context.Context, info *model.Me
 	return nextTime.Unix()
 }
 
+const (
+	meetingPatrolInterval = 60 * time.Second
+	meetingPatrolLockTTL  = 50 * time.Second
+	meetingPatrolLockKey  = "om:meeting:patrol_lock"
+	directCallSoloGrace   = int64(120)
+	soloSinceKeyTTL       = 10 * time.Minute
+)
+
+func meetingSoloSinceKey(meetingID string) string {
+	return "om:meeting:solo_since:" + meetingID
+}
+
+func isAgentParticipant(p *lklivekit.ParticipantInfo) bool {
+	if p == nil {
+		return true
+	}
+	if p.GetKind() == lklivekit.ParticipantInfo_AGENT {
+		return true
+	}
+	id := strings.TrimSpace(p.Identity)
+	return strings.HasPrefix(id, "lk-agent-") || strings.HasPrefix(id, "agent-") || strings.HasPrefix(id, "agent_")
+}
+
+func (s *meetingServer) countActiveHumanParticipants(ctx context.Context, roomID string) (int, error) {
+	if s.meetingRtc == nil {
+		return 0, nil
+	}
+	ps, err := s.meetingRtc.ListParticipants(ctx, roomID)
+	if err != nil {
+		if errs.ErrRecordNotFound.Is(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	count := 0
+	for _, p := range ps {
+		if !isAgentParticipant(p) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (s *meetingServer) getOrSetSoloSince(ctx context.Context, meetingID string, nowSec int64) int64 {
+	if s.rdb != nil {
+		key := meetingSoloSinceKey(meetingID)
+		ok, err := s.rdb.SetNX(ctx, key, strconv.FormatInt(nowSec, 10), soloSinceKeyTTL).Result()
+		if err == nil {
+			if ok {
+				return nowSec
+			}
+			if raw, gErr := s.rdb.Get(ctx, key).Result(); gErr == nil {
+				if ts, pErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); pErr == nil && ts > 0 {
+					return ts
+				}
+			}
+		}
+	}
+	s.soloMu.Lock()
+	defer s.soloMu.Unlock()
+	if s.soloSince == nil {
+		s.soloSince = make(map[string]int64)
+	}
+	if prev, ok := s.soloSince[meetingID]; ok && prev > 0 {
+		return prev
+	}
+	s.soloSince[meetingID] = nowSec
+	return nowSec
+}
+
+func (s *meetingServer) clearSoloSince(ctx context.Context, meetingID string) {
+	if s.rdb != nil {
+		_ = s.rdb.Del(ctx, meetingSoloSinceKey(meetingID)).Err()
+	}
+	s.soloMu.Lock()
+	if s.soloSince != nil {
+		delete(s.soloSince, meetingID)
+	}
+	s.soloMu.Unlock()
+}
+
+func (s *meetingServer) shouldCloseMeetingAfterExpiry(ctx context.Context, info *model.MeetingInfo, nowSec int64) bool {
+	if info == nil {
+		return false
+	}
+	count, err := s.countActiveHumanParticipants(ctx, info.MeetingID)
+	if err != nil {
+		log.ZWarn(ctx, "skip closing expired meeting due to livekit query error", err, "meetingID", info.MeetingID)
+		return false
+	}
+	if count == 0 {
+		s.clearSoloSince(ctx, info.MeetingID)
+		return true
+	}
+	if info.MeetingType == "direct_call" {
+		if count >= 2 {
+			s.clearSoloSince(ctx, info.MeetingID)
+			return false
+		}
+		since := s.getOrSetSoloSince(ctx, info.MeetingID, nowSec)
+		if nowSec-since >= directCallSoloGrace {
+			s.clearSoloSince(ctx, info.MeetingID)
+			return true
+		}
+		return false
+	}
+	// Normal scheduled/immediate meetings with >=1 active human remain alive.
+	return false
+}
+
+func (s *meetingServer) runMeetingStatusPatrol(ctx context.Context) {
+	ticker := time.NewTicker(meetingPatrolInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if s.rdb != nil {
+				locked, err := s.rdb.SetNX(ctx, meetingPatrolLockKey, "1", meetingPatrolLockTTL).Result()
+				if err != nil || !locked {
+					continue
+				}
+			}
+			patrolCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			s.refreshMeetingStatus(patrolCtx)
+			cancel()
+		}
+	}
+}
+
 func (s *meetingServer) refreshMeetingStatus(ctx context.Context) {
+	if s.meetingStorageHandler == nil {
+		return
+	}
 	meetings, err := s.meetingStorageHandler.FindByStatus(ctx, []string{constant.InProgress, constant.Scheduled}, "")
 	if err != nil {
 		log.ZError(ctx, "find meetings failed", err)
 		return
 	}
+	nowSec := time.Now().Unix()
 	for _, one := range meetings {
 		updateData := map[string]any{}
 		if one.RepeatType == constant.NoneRepeat || one.RepeatType == "" {
@@ -440,7 +607,12 @@ func (s *meetingServer) refreshMeetingStatus(ctx context.Context) {
 		}
 		if len(updateData) > 0 {
 			if updateData["status"] == constant.Completed {
-				_ = s.handleCompleteMeeting(ctx, one.MeetingID)
+				if !s.shouldCloseMeetingAfterExpiry(ctx, one, nowSec) {
+					continue
+				}
+				if err := s.handleCompleteMeeting(ctx, one.MeetingID); err != nil {
+					continue
+				}
 			}
 			if err := s.meetingStorageHandler.Update(ctx, one.MeetingID, updateData); err != nil {
 				log.ZError(ctx, "update meeting status failed", err)

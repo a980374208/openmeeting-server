@@ -16,6 +16,8 @@ package config
 
 import (
 	_ "embed"
+	"fmt"
+	"strings"
 
 	"github.com/openimsdk/tools/db/mongoutil"
 	"github.com/openimsdk/tools/db/redisutil"
@@ -49,11 +51,80 @@ type Share struct {
 	RpcRegisterName RpcRegisterName `mapstructure:"rpcRegisterName"`
 }
 
+type TokenConfig struct {
+	Secret                    string         `mapstructure:"secret"`
+	PreviousSecrets           []string       `mapstructure:"previousSecrets"`
+	Expires                   int            `mapstructure:"expire"`
+	AccessExpireSeconds       int            `mapstructure:"accessExpireSeconds"`
+	LegacyAccessExpireSeconds int            `mapstructure:"legacyAccessExpireSeconds"`
+	RefreshExpireDays         int            `mapstructure:"refreshExpireDays"`
+	MaxSessionLifetimeDays    int            `mapstructure:"maxSessionLifetimeDays"`
+	RefreshGraceSeconds       int            `mapstructure:"refreshGraceSeconds"`
+	AccessVersionGraceSeconds int            `mapstructure:"accessVersionGraceSeconds"`
+	AllowLegacyToken          *bool          `mapstructure:"allowLegacyToken"`
+	MaxActiveSessions         map[string]int `mapstructure:"maxActiveSessions"`
+}
+
+func (t TokenConfig) ValidateSigningSecrets() error {
+	for _, key := range append([]string{t.Secret}, t.PreviousSecrets...) {
+		if len(strings.TrimSpace(key)) < 32 {
+			return fmt.Errorf("configure a private JWT signing secret of at least 32 bytes for each key")
+		}
+	}
+	return nil
+}
+
+func (t TokenConfig) Normalized(fallbackSecret string, fallbackExpireDays int) TokenConfig {
+	out := t
+	if out.Secret == "" {
+		out.Secret = fallbackSecret
+	}
+	if out.Expires <= 0 {
+		out.Expires = fallbackExpireDays
+	}
+	if out.AccessExpireSeconds <= 0 {
+		out.AccessExpireSeconds = 7200
+	}
+	if out.LegacyAccessExpireSeconds <= 0 {
+		if out.Expires > 0 {
+			out.LegacyAccessExpireSeconds = out.Expires * 86400
+		} else {
+			out.LegacyAccessExpireSeconds = 86400
+		}
+	}
+	if out.RefreshExpireDays <= 0 {
+		out.RefreshExpireDays = 30
+	}
+	if out.MaxSessionLifetimeDays <= 0 {
+		out.MaxSessionLifetimeDays = 180
+	}
+	if out.RefreshGraceSeconds <= 0 {
+		out.RefreshGraceSeconds = 60
+	}
+	if out.AccessVersionGraceSeconds <= 0 {
+		out.AccessVersionGraceSeconds = 30
+	}
+	if out.AllowLegacyToken == nil {
+		v := true
+		out.AllowLegacyToken = &v
+	}
+	if len(out.MaxActiveSessions) == 0 {
+		out.MaxActiveSessions = map[string]int{
+			"desktop": 1,
+			"mobile":  1,
+			"web":     2,
+		}
+	}
+	return out
+}
+
 type API struct {
-	Secret      string   `mapstructure:"secret"`
-	Expire      int      `mapstructure:"expire"`
-	OrgFounders []string `mapstructure:"orgFounders"`
-	Api         struct {
+	Secret         string      `mapstructure:"secret"`
+	Expire         int         `mapstructure:"expire"`
+	Token          TokenConfig `mapstructure:"token"`
+	OrgFounders    []string    `mapstructure:"orgFounders"`
+	TrustedProxies []string    `mapstructure:"trustedProxies"`
+	Api            struct {
 		ListenIP string `mapstructure:"listenIP"`
 		Ports    []int  `mapstructure:"ports"`
 	} `mapstructure:"api"`
@@ -62,6 +133,10 @@ type API struct {
 		Ports      []int  `mapstructure:"ports"`
 		GrafanaURL string `mapstructure:"grafanaURL"`
 	} `mapstructure:"prometheus"`
+}
+
+func (a API) EffectiveToken() TokenConfig {
+	return a.Token.Normalized(a.Secret, a.Expire)
 }
 
 type Prometheus struct {
@@ -75,11 +150,12 @@ type User struct {
 		ListenIP   string `mapstructure:"listenIP"`
 		Ports      []int  `mapstructure:"ports"`
 	} `mapstructure:"rpc"`
-	Token struct {
-		Secret  string `mapstructure:"secret"`
-		Expires int    `mapstructure:"expire"`
-	} `mapstructure:"token"`
-	Prometheus Prometheus `mapstructure:"prometheus"`
+	Token      TokenConfig `mapstructure:"token"`
+	Prometheus Prometheus  `mapstructure:"prometheus"`
+}
+
+func (u User) EffectiveToken() TokenConfig {
+	return u.Token.Normalized("", 1)
 }
 
 type Meeting struct {
@@ -134,10 +210,13 @@ type PushConfig struct {
 }
 
 type RTC struct {
-	URL       []string `mapstructure:"url"`
-	ApiKey    string   `mapstructure:"apiKey"`
-	ApiSecret string   `mapstructure:"apiSecret"`
-	InnerURL  string   `mapstructure:"innerURL"`
+	SignalListen           string   `mapstructure:"signalListen"`
+	URL                    []string `mapstructure:"url"`
+	ApiKey                 string   `mapstructure:"apiKey"`
+	ApiSecret              string   `mapstructure:"apiSecret"`
+	InnerURL               string   `mapstructure:"innerURL"`
+	JoinTokenExpireSeconds int      `mapstructure:"joinTokenExpireSeconds"`
+	EmptyTimeoutSeconds    uint32   `mapstructure:"emptyTimeoutSeconds"`
 }
 
 type Redis struct {

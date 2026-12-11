@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"google.golang.org/grpc"
+	"github.com/openimsdk/openmeeting-server/pkg/rtc"
 	"google.golang.org/grpc/metadata"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/golang/protobuf/jsonpb"
+	"github.com/openimsdk/openmeeting-server/pkg/callrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/common"
 	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
@@ -18,23 +19,63 @@ import (
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
+	"slices"
 )
 
-// The stored value belongs to the room. Older documents have no policy.
-func createdRoomPolicy(ctx context.Context) *bool {
-	md, _ := metadata.FromIncomingContext(ctx)
-	values := md.Get("cohavora-create-e2ee")
-	if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
-		return nil
+func extractMeetingMetaValue(ctx context.Context, key string) string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ""
 	}
-	required := values[0] == "true"
-	return &required
+	vals := md.Get(strings.ToLower(key))
+	if len(vals) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(vals[0])
 }
 
-func reportRoomPolicy(ctx context.Context, info *model.MeetingInfo) {
-	if info.E2EERequired != nil {
-		_ = grpc.SetHeader(ctx, metadata.Pairs("cohavora-room-e2ee", strconv.FormatBool(*info.E2EERequired)))
+func extractMeetingMetaCSV(ctx context.Context, key string) []string {
+	raw := extractMeetingMetaValue(ctx, key)
+	if raw == "" {
+		return nil
 	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func meetingParticipantSessionKey(meetingID, userID string) string {
+	return "om:meeting:participant_session:" + meetingID + ":" + userID
+}
+
+func (s *meetingServer) recordParticipantSession(ctx context.Context, meetingID, userID, sessionID string) {
+	if s.rdb == nil || meetingID == "" || userID == "" || sessionID == "" {
+		return
+	}
+	_ = s.rdb.Set(ctx, meetingParticipantSessionKey(meetingID, userID), sessionID, 24*time.Hour).Err()
+}
+
+func (s *meetingServer) getParticipantSession(ctx context.Context, meetingID, userID string) string {
+	if s.rdb == nil || meetingID == "" || userID == "" {
+		return ""
+	}
+	val, err := s.rdb.Get(ctx, meetingParticipantSessionKey(meetingID, userID)).Result()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
+}
+
+func (s *meetingServer) clearParticipantSession(ctx context.Context, meetingID, userID string) error {
+	if s.rdb == nil || meetingID == "" || userID == "" {
+		return nil
+	}
+	return s.rdb.Del(ctx, meetingParticipantSessionKey(meetingID, userID)).Err()
 }
 
 func extractMeetingLockSetting(dbInfo *model.MeetingInfo, metaData *pbmeeting.MeetingMetadata) bool {
@@ -95,6 +136,9 @@ func mergeUniqueStrings(a, b []string) []string {
 // BookMeeting Implement the MeetingServiceServer interface
 func (s *meetingServer) BookMeeting(ctx context.Context, req *pbmeeting.BookMeetingReq) (*pbmeeting.BookMeetingResp, error) {
 	resp := &pbmeeting.BookMeetingResp{}
+	if req.GetCreatorDefinedMeetingInfo() == nil {
+		return resp, errs.ErrArgs.WrapMsg("meeting info is required")
+	}
 	creatorID, err := resolveAuthenticatedUserID(ctx, req.CreatorUserID)
 	if err != nil {
 		return resp, err
@@ -102,12 +146,15 @@ func (s *meetingServer) BookMeeting(ctx context.Context, req *pbmeeting.BookMeet
 	if creatorID == "" {
 		return resp, errs.ErrArgs.WrapMsg("creatorUserID is required")
 	}
+	if !validRepeatRequest(req.RepeatInfo) {
+		return resp, errs.ErrArgs.WrapMsg("invalid custom repeat rule")
+	}
 	req.CreatorUserID = creatorID
 	meetingDBInfo, err := s.generateMeetingDBData4Booking(ctx, req)
 	if err != nil {
 		return resp, errs.WrapMsg(err, "generate meeting data failed")
 	}
-	meetingDBInfo.E2EERequired = createdRoomPolicy(ctx)
+	meetingDBInfo.E2EERequired = req.E2EeRequired
 	metaData, err := s.generateMeetingMetaData(ctx, meetingDBInfo)
 	if err != nil {
 		return resp, errs.WrapMsg(err, "generate meeting meta data failed")
@@ -117,12 +164,17 @@ func (s *meetingServer) BookMeeting(ctx context.Context, req *pbmeeting.BookMeet
 	if err != nil {
 		return resp, err
 	}
+	resp.E2EeRequired = meetingDBInfo.E2EERequired
 	resp.Detail = metaData.Detail
+	resp.Detail.E2EeRequired = meetingDBInfo.E2EERequired
 	return resp, nil
 }
 
 func (s *meetingServer) CreateImmediateMeeting(ctx context.Context, req *pbmeeting.CreateImmediateMeetingReq) (*pbmeeting.CreateImmediateMeetingResp, error) {
 	resp := &pbmeeting.CreateImmediateMeetingResp{}
+	if req.GetCreatorDefinedMeetingInfo() == nil {
+		return resp, errs.ErrArgs.WrapMsg("meeting info is required")
+	}
 	creatorID, err := resolveAuthenticatedUserID(ctx, req.CreatorUserID)
 	if err != nil {
 		return resp, err
@@ -132,7 +184,11 @@ func (s *meetingServer) CreateImmediateMeeting(ctx context.Context, req *pbmeeti
 	}
 	req.CreatorUserID = creatorID
 
-	return s.createImmediateMeeting(ctx, req, createdRoomPolicy(ctx))
+	createResp, err := s.createImmediateMeeting(ctx, req, req.E2EeRequired)
+	if err == nil && createResp != nil && createResp.Detail != nil && createResp.Detail.Info != nil && createResp.Detail.Info.SystemGenerated != nil {
+		s.recordParticipantSession(ctx, createResp.Detail.Info.SystemGenerated.MeetingID, req.CreatorUserID, extractMeetingMetaValue(ctx, "cohavora-session-id"))
+	}
+	return createResp, err
 }
 
 // Called after the public entry authenticated the creator, or after an accepted
@@ -164,26 +220,37 @@ func (s *meetingServer) createImmediateMeeting(ctx context.Context, req *pbmeeti
 	}
 	participantMetaData := s.generateParticipantMetaData(userInfo)
 
-	_, token, liveUrl, err := s.meetingRtc.CreateRoom(ctx, meetingDBInfo.MeetingID, req.CreatorUserID, metaData, participantMetaData, s.userRpc)
+	roomSID, token, liveUrl, err := s.meetingRtc.CreateRoom(ctx, meetingDBInfo.MeetingID, req.CreatorUserID, metaData, participantMetaData)
 	if err != nil {
+		if roomSID != "" {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if cleanupErr := s.meetingRtc.CloseRoom(cleanupCtx, meetingDBInfo.MeetingID); cleanupErr != nil {
+				log.ZWarn(cleanupCtx, "close partially created meeting", cleanupErr, "meetingID", meetingDBInfo.MeetingID)
+			}
+		}
 		return resp, err
 	}
 
 	err = s.meetingStorageHandler.Create(ctx, []*model.MeetingInfo{meetingDBInfo})
 	if err != nil {
+		_ = s.meetingRtc.CloseRoom(ctx, meetingDBInfo.MeetingID)
 		return resp, err
 	}
 
 	// create meeting meta data
 	if err := s.meetingRtc.UpdateMetaData(ctx, metaData); err != nil {
+		_ = s.meetingRtc.CloseRoom(ctx, meetingDBInfo.MeetingID)
+		_ = s.meetingStorageHandler.Delete(ctx, meetingDBInfo.MeetingID)
 		return resp, err
 	}
 	if s.eventHub != nil {
 		_ = s.eventHub.SetUserInMeeting(ctx, req.CreatorUserID, meetingDBInfo.MeetingID)
 	}
 
-	reportRoomPolicy(ctx, meetingDBInfo)
+	resp.E2EeRequired = meetingDBInfo.E2EERequired
 	resp.Detail = metaData.Detail
+	resp.Detail.E2EeRequired = meetingDBInfo.E2EERequired
 	resp.LiveKit = &pbmeeting.LiveKit{
 		Token: token,
 		Url:   liveUrl,
@@ -211,7 +278,7 @@ func (s *meetingServer) JoinMeeting(ctx context.Context, req *pbmeeting.JoinMeet
 	if err != nil {
 		return resp, errs.WrapMsg(err, "get meeting data failed")
 	}
-	reportRoomPolicy(ctx, dbInfo)
+	resp.E2EeRequired = dbInfo.E2EERequired
 
 	inMeeting, err := s.checkUserInMeeting(ctx, req.UserID)
 	if err != nil {
@@ -219,6 +286,12 @@ func (s *meetingServer) JoinMeeting(ctx context.Context, req *pbmeeting.JoinMeet
 	}
 	if inMeeting {
 		return resp, servererrs.ErrMeetingUserLimit.WrapMsg("user already in meeting")
+	}
+	if dbInfo.InviteKeyConfirmationRequired && req.UserID != dbInfo.CreatorUserID {
+		sid := extractMeetingMetaValue(ctx, "cohavora-session-id")
+		if sid == "" || s.getParticipantSession(ctx, req.MeetingID, req.UserID) != sid {
+			return resp, servererrs.ErrMeetingAuthCheck.WrapMsg("key-confirmed invitation required")
+		}
 	}
 
 	room, err := s.meetingRtc.GetRoom(ctx, req.MeetingID)
@@ -251,7 +324,7 @@ func (s *meetingServer) JoinMeeting(ctx context.Context, req *pbmeeting.JoinMeet
 				}
 			}
 		}
-		_, token, liveUrl, err := s.meetingRtc.CreateRoom(ctx, dbInfo.MeetingID, userInfo.UserID, metaData, participantMetaData, s.userRpc)
+		_, token, liveUrl, err := s.meetingRtc.CreateRoom(ctx, dbInfo.MeetingID, userInfo.UserID, metaData, participantMetaData)
 		if err != nil {
 			return resp, err
 		}
@@ -259,6 +332,7 @@ func (s *meetingServer) JoinMeeting(ctx context.Context, req *pbmeeting.JoinMeet
 		if s.eventHub != nil {
 			_ = s.eventHub.SetUserInMeeting(ctx, req.UserID, dbInfo.MeetingID)
 		}
+		s.recordParticipantSession(ctx, dbInfo.MeetingID, req.UserID, extractMeetingMetaValue(ctx, "cohavora-session-id"))
 		resp.LiveKit = &pbmeeting.LiveKit{
 			Token: token,
 			Url:   liveUrl,
@@ -308,6 +382,7 @@ func (s *meetingServer) JoinMeeting(ctx context.Context, req *pbmeeting.JoinMeet
 	if s.eventHub != nil {
 		_ = s.eventHub.SetUserInMeeting(ctx, req.UserID, req.MeetingID)
 	}
+	s.recordParticipantSession(ctx, req.MeetingID, req.UserID, extractMeetingMetaValue(ctx, "cohavora-session-id"))
 	resp.LiveKit = &pbmeeting.LiveKit{
 		Token: token,
 		Url:   liveUrl,
@@ -333,24 +408,23 @@ func (s *meetingServer) GetMeetingToken(ctx context.Context, req *pbmeeting.GetM
 	if err != nil {
 		return resp, errs.WrapMsg(err, "get meeting data failed")
 	}
-	reportRoomPolicy(ctx, dbInfo)
+	resp.E2EeRequired = dbInfo.E2EERequired
 	if dbInfo.Status == constant.Completed && dbInfo.RepeatType == "" {
 		return resp, servererrs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
 	}
 
 	metaData, _ := s.meetingRtc.GetRoomData(ctx, req.MeetingID)
-	admitted := s.isMeetingHostOrCoHost(metaData, dbInfo.CreatorUserID, req.UserID)
-	if !admitted {
+	admitted := req.UserID == dbInfo.CreatorUserID
+	if !admitted && !dbInfo.InviteKeyConfirmationRequired {
 		if member, mErr := s.isActiveMeetingMember(ctx, req.MeetingID, metaData, dbInfo.CreatorUserID, req.UserID); mErr == nil && member {
 			admitted = true
 		}
 	}
-	if !admitted && s.eventHub != nil {
-		if cachedRoomID, gErr := s.eventHub.GetUserInMeeting(ctx, req.UserID); gErr == nil && cachedRoomID == req.MeetingID {
-			admitted = true
-		}
-	}
 	if !admitted {
+		sid := extractMeetingMetaValue(ctx, "cohavora-session-id")
+		admitted = sid != "" && s.getParticipantSession(ctx, req.MeetingID, req.UserID) == sid
+	}
+	if !admitted && !dbInfo.InviteKeyConfirmationRequired {
 		locked := extractMeetingLockSetting(dbInfo, metaData)
 		if s.hasInviteAdmission(ctx, dbInfo, req.UserID, locked) {
 			admitted = true
@@ -380,6 +454,26 @@ func (s *meetingServer) GetMeetingToken(ctx context.Context, req *pbmeeting.GetM
 	return resp, nil
 }
 
+func (s *meetingServer) clearMemberAdmission(ctx context.Context, meetingID, userID string) error {
+	if err := s.clearParticipantSession(ctx, meetingID, userID); err != nil {
+		return err
+	}
+	incoming, err := s.GetActiveIncomingCall(ctx, &callrpc.GetActiveIncomingCallReq{UserID: userID})
+	if err != nil {
+		return err
+	}
+	if incoming != nil && incoming.Session != nil && incoming.Session.Mode == callrpc.CallModeMeetingInvite && incoming.Session.MeetingID == meetingID {
+		_, _, err = s.transitionCallState(ctx, incoming.Session.CallID, callrpc.CallStateCancelled)
+		if err != nil && !servererrs.ErrCallAlreadyEnded.Is(err) && !servererrs.ErrCallNotFound.Is(err) {
+			return err
+		}
+	}
+	if s.eventHub != nil {
+		return s.eventHub.ClearUserInMeeting(ctx, userID, meetingID)
+	}
+	return nil
+}
+
 func (s *meetingServer) LeaveMeeting(ctx context.Context, req *pbmeeting.LeaveMeetingReq) (*pbmeeting.LeaveMeetingResp, error) {
 	resp := &pbmeeting.LeaveMeetingResp{}
 	userID, err := resolveAuthenticatedUserID(ctx, req.UserID)
@@ -391,13 +485,12 @@ func (s *meetingServer) LeaveMeeting(ctx context.Context, req *pbmeeting.LeaveMe
 	}
 	req.UserID = userID
 
+	if err := s.clearMemberAdmission(ctx, req.MeetingID, req.UserID); err != nil {
+		return resp, err
+	}
 	if err := s.meetingRtc.RemoveParticipant(ctx, req.MeetingID, req.UserID); err != nil {
 		return resp, err
 	}
-	if s.eventHub != nil {
-		_ = s.eventHub.ClearUserInMeeting(ctx, req.UserID, req.MeetingID)
-	}
-
 	return resp, nil
 }
 
@@ -444,8 +537,15 @@ func (s *meetingServer) EndMeeting(ctx context.Context, req *pbmeeting.EndMeetin
 	if s.eventHub != nil {
 		for _, uid := range participantIDs {
 			_ = s.eventHub.ClearUserInMeeting(ctx, uid, req.MeetingID)
+			s.clearParticipantSession(ctx, req.MeetingID, uid)
 		}
 		_ = s.eventHub.ClearUserInMeeting(ctx, req.UserID, req.MeetingID)
+		s.clearParticipantSession(ctx, req.MeetingID, req.UserID)
+	} else {
+		for _, uid := range participantIDs {
+			s.clearParticipantSession(ctx, req.MeetingID, uid)
+		}
+		s.clearParticipantSession(ctx, req.MeetingID, req.UserID)
 	}
 	if req.EndType == pbmeeting.MeetingEndType_EndType {
 		if err := s.meetingStorageHandler.Update(ctx, req.MeetingID, updateData); err != nil {
@@ -472,7 +572,6 @@ func (s *meetingServer) GetMeetings(ctx context.Context, req *pbmeeting.GetMeeti
 		return resp, errs.ErrArgs.WrapMsg("userID is required")
 	}
 	req.UserID = userID
-	s.refreshMeetingStatus(ctx)
 
 	// A meeting's creator is immutable. Only the ongoing catalog follows the
 	// current host; booked and completed meetings remain with their creator.
@@ -486,6 +585,7 @@ func (s *meetingServer) GetMeetings(ctx context.Context, req *pbmeeting.GetMeeti
 		}
 	}
 	var meetingDetails []*pbmeeting.MeetingInfoSetting
+	var invitedOngoing []*model.MeetingInfo
 	if includeInProgress {
 		ongoing, err := s.getHostedInProgressMeetings(ctx, req.UserID)
 		if err != nil {
@@ -493,33 +593,40 @@ func (s *meetingServer) GetMeetings(ctx context.Context, req *pbmeeting.GetMeeti
 		}
 		meetingDetails = append(meetingDetails, ongoing...)
 		// Also include ongoing meetings where req.UserID is an invitee.
-		if invitedOngoing, iErr := s.meetingStorageHandler.FindByStatus(ctx, []string{constant.InProgress}, req.UserID); iErr == nil {
-			for _, meeting := range invitedOngoing {
-				if meeting.CreatorUserID == req.UserID {
-					continue
-				}
-				if detailSetting, dErr := s.getMeetingDetailSetting(ctx, meeting); dErr == nil {
-					if !isUserHostOrCoHostInDetail(detailSetting, meeting.CreatorUserID, req.UserID) &&
-						detailSetting.Info != nil && detailSetting.Info.CreatorDefinedMeeting != nil {
-						detailSetting.Info.CreatorDefinedMeeting.Password = ""
-					}
-					meetingDetails = append(meetingDetails, detailSetting)
-				}
-			}
+		if list, iErr := s.meetingStorageHandler.FindByStatus(ctx, []string{constant.InProgress}, req.UserID); iErr == nil {
+			invitedOngoing = list
 		}
 	}
+	var creatorMeetings []*model.MeetingInfo
 	if len(creatorStatuses) > 0 {
 		meetings, err := s.meetingStorageHandler.FindByStatus(ctx, creatorStatuses, req.UserID)
 		if err != nil {
 			return resp, err
 		}
-		for _, meeting := range meetings {
-			detailSetting, err := s.getMeetingDetailSetting(ctx, meeting)
-			if err != nil {
-				continue
+		creatorMeetings = meetings
+	}
+	creatorMap := s.batchCreatorsUserMap(ctx, invitedOngoing, creatorMeetings)
+	for _, meeting := range invitedOngoing {
+		if meeting.CreatorUserID == req.UserID {
+			continue
+		}
+		if detailSetting, dErr := s.getMeetingDetailSettingBatch(ctx, meeting, creatorMap); dErr == nil {
+			if !isUserHostOrCoHostInDetail(detailSetting, meeting.CreatorUserID, req.UserID) &&
+				detailSetting.Info != nil && detailSetting.Info.CreatorDefinedMeeting != nil {
+				detailSetting.Info.CreatorDefinedMeeting.Password = ""
 			}
 			meetingDetails = append(meetingDetails, detailSetting)
 		}
+	}
+	for _, meeting := range creatorMeetings {
+		detailSetting, err := s.getMeetingDetailSettingBatch(ctx, meeting, creatorMap)
+		if err != nil {
+			continue
+		}
+		if !isUserHostOrCoHostInDetail(detailSetting, meeting.CreatorUserID, userID) && detailSetting.GetInfo().GetCreatorDefinedMeeting() != nil {
+			detailSetting.Info.CreatorDefinedMeeting.Password = ""
+		}
+		meetingDetails = append(meetingDetails, detailSetting)
 	}
 	// A meeting can end between the ongoing snapshot and the creator query.
 	// Keep the later record without returning duplicate identities.
@@ -562,17 +669,42 @@ func (s *meetingServer) GetMeeting(ctx context.Context, req *pbmeeting.GetMeetin
 	if err != nil {
 		return resp, err
 	}
+	unavailable := errs.ErrRecordNotFound.WrapMsg("meeting detail unavailable")
+	if opUserID == "" {
+		return resp, unavailable
+	}
 	meetingDBInfo, err := s.meetingStorageHandler.TakeWithError(ctx, req.MeetingID)
+	if errs.ErrRecordNotFound.Is(err) || (err == nil && meetingDBInfo == nil) {
+		return resp, unavailable
+	}
 	if err != nil {
 		return resp, err
 	}
-
-	detailSetting, err := s.getMeetingDetailSetting(ctx, meetingDBInfo)
+	meta, metaErr := s.meetingRtc.GetRoomData(ctx, req.MeetingID)
+	if metaErr == nil {
+		metaErr = validateCatalogMetadata(req.MeetingID, meta)
+	}
+	if metaErr != nil {
+		meta = nil
+	}
+	host := s.isMeetingHostOrCoHost(meta, meetingDBInfo.CreatorUserID, opUserID)
+	if !host && !s.hasInviteAdmission(ctx, meetingDBInfo, opUserID, false) {
+		if meetingDBInfo.Status != constant.InProgress {
+			return resp, unavailable
+		}
+		member, _ := s.isActiveMeetingMember(ctx, req.MeetingID, meta, meetingDBInfo.CreatorUserID, opUserID)
+		if !member {
+			return resp, unavailable
+		}
+	}
+	if meetingDBInfo.Status == constant.InProgress && metaErr != nil {
+		return resp, errs.WrapMsg(metaErr, "current meeting ownership is unavailable")
+	}
+	detailSetting, err := s.getMeetingDetailSettingWithMetadata(ctx, meetingDBInfo, meta)
 	if err != nil {
 		return resp, err
 	}
-	if !isUserHostOrCoHostInDetail(detailSetting, meetingDBInfo.CreatorUserID, opUserID) &&
-		detailSetting != nil && detailSetting.Info != nil && detailSetting.Info.CreatorDefinedMeeting != nil {
+	if !host {
 		detailSetting.Info.CreatorDefinedMeeting.Password = ""
 	}
 	resp.MeetingDetail = detailSetting
@@ -605,6 +737,9 @@ func (s *meetingServer) UpdateMeeting(ctx context.Context, req *pbmeeting.Update
 		return resp, servererrs.ErrMeetingAuthCheck.WrapMsg("user did not have permission to update meeting")
 	}
 
+	if !validRepeatRequest(req.RepeatInfo) {
+		return resp, errs.ErrArgs.WrapMsg("invalid custom repeat rule")
+	}
 	updateData := s.getDBUpdateData(ctx, info, req)
 
 	if len(*updateData) == 0 {
@@ -815,12 +950,27 @@ func (s *meetingServer) RemoveParticipants(ctx context.Context, req *pbmeeting.R
 	}
 	var failedList []string
 	var successList []string
+	kick := s.meetingRtc.RemoveParticipant
+	if admission, ok := s.meetingRtc.(rtc.RevocableAdmission); ok {
+		kick = admission.KickParticipant
+	}
 	for _, one := range req.ParticipantUserIDs {
-		if err = s.meetingRtc.RemoveParticipant(ctx, req.MeetingID, one); err != nil {
+		if err := s.clearMemberAdmission(ctx, req.MeetingID, one); err != nil {
+			failedList = append(failedList, one)
+			continue
+		}
+		if err = kick(ctx, req.MeetingID, one); err != nil {
 			log.ZError(ctx, "remove participant out of the meeting failed", err)
 			failedList = append(failedList, one)
 		} else {
 			successList = append(successList, one)
+		}
+	}
+	before := len(metaData.PersonalData)
+	metaData.PersonalData = slices.DeleteFunc(metaData.PersonalData, func(p *pbmeeting.PersonalData) bool { return p != nil && slices.Contains(successList, p.UserID) })
+	if before != len(metaData.PersonalData) {
+		if err := s.meetingRtc.UpdateMetaData(ctx, metaData); err != nil {
+			return resp, err
 		}
 	}
 	resp.FailedUserIDList = failedList
@@ -852,13 +1002,16 @@ func (s *meetingServer) SetMeetingHostInfo(ctx context.Context, req *pbmeeting.S
 		return resp, servererrs.ErrMeetingAuthCheck.WrapMsg("user did not have permission to set host info of the meeting")
 	}
 	if req.HostUserID != nil {
+		if strings.TrimSpace(req.HostUserID.Value) == "" {
+			return resp, errs.ErrArgs.WrapMsg("host user is required")
+		}
 		metaData.Detail.Info.CreatorDefinedMeeting.HostUserID = req.HostUserID.Value
 		if err := s.sendMeetingHostData2Client(ctx, req.MeetingID, req.UserID, req.HostUserID.Value, constant.HostTypeHost); err != nil {
 			return resp, errs.ErrArgs.WrapMsg("notify host info to participant failed")
 		}
 	}
 	if req.CoHostUserIDs != nil {
-		metaData.Detail.Info.CreatorDefinedMeeting.CoHostUSerID = s.mergeAndUnique(
+		metaData.Detail.Info.CreatorDefinedMeeting.CoHostUSerID = mergeUniqueStrings(
 			metaData.Detail.Info.CreatorDefinedMeeting.CoHostUSerID, req.CoHostUserIDs)
 
 		for _, one := range req.CoHostUserIDs {
@@ -876,9 +1029,20 @@ func (s *meetingServer) SetMeetingHostInfo(ctx context.Context, req *pbmeeting.S
 func (s *meetingServer) CleanPreviousMeetings(ctx context.Context, req *pbmeeting.CleanPreviousMeetingsReq) (*pbmeeting.CleanPreviousMeetingsResp, error) {
 	resp := &pbmeeting.CleanPreviousMeetingsResp{}
 
+	targetSessionIDs := extractMeetingMetaCSV(ctx, "cohavora-target-session-ids")
+	targetDeviceIDs := extractMeetingMetaCSV(ctx, "cohavora-target-device-ids")
+	targetSessionSet := make(map[string]bool, len(targetSessionIDs))
+	for _, sid := range targetSessionIDs {
+		targetSessionSet[sid] = true
+	}
+
 	if req.UserID != "" && (req.ReasonCode == int32(pbmeeting.KickOffReason_Logout) ||
 		req.ReasonCode == int32(pbmeeting.KickOffReason_DuplicatedLogin)) {
-		s.clearUserPushTokens(ctx, req.UserID)
+		if len(targetDeviceIDs) > 0 {
+			s.clearUserDevicePushTokens(ctx, req.UserID, targetDeviceIDs)
+		} else {
+			s.clearUserPushTokens(ctx, req.UserID)
+		}
 	}
 
 	rooms, err := s.meetingRtc.GetAllRooms(ctx)
@@ -896,6 +1060,11 @@ func (s *meetingServer) CleanPreviousMeetings(ctx context.Context, req *pbmeetin
 			if p.Identity != req.UserID {
 				continue
 			}
+			if len(targetSessionSet) > 0 {
+				if recordedSID := s.getParticipantSession(ctx, room.Name, req.UserID); recordedSID != "" && !targetSessionSet[recordedSID] {
+					continue
+				}
+			}
 			if err := s.notifyKickOffMeetingInfo2Client(ctx, room.Name, req.UserID, req.Reason, pbmeeting.KickOffReason(req.ReasonCode)); err != nil {
 				log.ZError(ctx, "notify kickoff msg to client error", err, "login and clean previous rooms", room.Name, req.UserID)
 			}
@@ -906,6 +1075,7 @@ func (s *meetingServer) CleanPreviousMeetings(ctx context.Context, req *pbmeetin
 			if s.eventHub != nil {
 				_ = s.eventHub.ClearUserInMeeting(ctx, req.UserID, room.Name)
 			}
+			s.clearParticipantSession(ctx, room.Name, req.UserID)
 		}
 	}
 

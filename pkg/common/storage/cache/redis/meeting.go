@@ -31,7 +31,7 @@ func NewMeeting(rdb redis.UniversalClient, meetingDB database.Meeting, options r
 	mc.SetRawRedisClient(rdb)
 	return &Meeting{
 		rdb:        rdb,
-		Meta:       NewMetaCacheRedis(rcClient),
+		Meta:       mc,
 		meetingDB:  meetingDB,
 		expireTime: meetingExpireTime,
 		rcClient:   rcClient,

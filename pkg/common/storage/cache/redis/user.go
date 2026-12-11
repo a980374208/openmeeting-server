@@ -46,12 +46,10 @@ type User struct {
 func NewUser(rdb redis.UniversalClient, userDB database.User, options rockscache.Options) cache.User {
 	rcClient := rockscache.NewClient(rdb, options)
 	mc := NewMetaCacheRedis(rcClient)
-	//u := localCache.User
-	//mc.SetTopic(u.Topic)
 	mc.SetRawRedisClient(rdb)
 	return &User{
 		rdb:        rdb,
-		Meta:       NewMetaCacheRedis(rcClient),
+		Meta:       mc,
 		userDB:     userDB,
 		expireTime: userExpireTime,
 		rcClient:   rcClient,
@@ -121,7 +119,14 @@ func (u *User) GetUserByAccount(ctx context.Context, account string) (*model.Use
 }
 
 func (u *User) CacheUserToken(ctx context.Context, userID, userToken string) error {
-	return errs.Wrap(u.rdb.Set(ctx, cachekey.GetUserTokenKey(userID), userToken, u.expireTime).Err())
+	return u.CacheUserTokenWithTTL(ctx, userID, userToken, u.expireTime)
+}
+
+func (u *User) CacheUserTokenWithTTL(ctx context.Context, userID, userToken string, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = u.expireTime
+	}
+	return errs.Wrap(u.rdb.Set(ctx, cachekey.GetUserTokenKey(userID), userToken, ttl).Err())
 }
 
 func (u *User) GetUserToken(ctx context.Context, userID string) (string, error) {

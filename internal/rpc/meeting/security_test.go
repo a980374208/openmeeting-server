@@ -2,11 +2,14 @@ package meeting
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	lklivekit "github.com/livekit/protocol/livekit"
+	"github.com/openimsdk/openmeeting-server/pkg/callrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
@@ -128,11 +131,15 @@ func (r *secMeetingRtc) GetRoomData(_ context.Context, _ string) (*pbmeeting.Mee
 	}
 	return r.roomMeta, nil
 }
-func (r *secMeetingRtc) CreateRoom(_ context.Context, roomID, identify string, roomMetaData *pbmeeting.MeetingMetadata, _ *pbmeeting.ParticipantMetaData, _ *rpcclient.User) (string, string, string, error) {
+func (r *secMeetingRtc) CreateRoom(_ context.Context, roomID, identify string, roomMetaData *pbmeeting.MeetingMetadata, _ *pbmeeting.ParticipantMetaData) (string, string, string, error) {
 	r.roomExists = true
 	r.createdMeta = roomMetaData
 	r.roomMeta = roomMetaData
 	return "RM_" + roomID, "tok_" + identify, "wss://lk.test", nil
+}
+func (r *secMeetingRtc) RemoveParticipant(_ context.Context, _, userID string) error {
+	r.participants = slices.DeleteFunc(r.participants, func(p *lklivekit.ParticipantInfo) bool { return p.Identity == userID })
+	return nil
 }
 func (r *secMeetingRtc) UpdateMetaData(_ context.Context, info *pbmeeting.MeetingMetadata) error {
 	r.updatedMetas = append(r.updatedMetas, info)
@@ -268,7 +275,7 @@ func TestSecurity_JoinMeeting_PasswordLockInviteAndFirstCreatorBranch(t *testing
 		t.Fatalf("correct password join failed: resp=%+v err=%v", respOk, err)
 	}
 
-	// 5. Locked room: even without password, non-host guest (and even booked invitee without active ticket) is blocked.
+	// 5. A locked room rejects ordinary guests and booking invitees without a current invitation.
 	rtcFake.roomExists = false
 	rtcFake.roomMeta = nil
 	_, err = srv.JoinMeeting(ctxWithOpUser("guest_1"), &pbmeeting.JoinMeetingReq{
@@ -283,14 +290,31 @@ func TestSecurity_JoinMeeting_PasswordLockInviteAndFirstCreatorBranch(t *testing
 	})
 	assertMeetingErrCode(t, err, servererrs.MeetingAuthCheckError)
 
-	// Active invite ticket penetrates lock.
-	srv.grantInviteTicket(context.Background(), "m_locked", "inv_1")
+	// A current invitation to this non-E2EE room permits entry until it is cancelled.
+	invite := callrpc.CallSessionDTO{
+		CallID: "invite1", MeetingID: "m_locked", CallerUserID: "host_1", CalleeUserID: "inv_1",
+		Mode: callrpc.CallModeMeetingInvite, State: callrpc.CallStateRinging,
+		ExpiresAtMs: time.Now().Add(time.Minute).UnixMilli(),
+	}
+	if err := srv.saveNewCallSession(context.Background(), invite); err != nil {
+		t.Fatal(err)
+	}
 	respTicket, err := srv.JoinMeeting(ctxWithOpUser("inv_1"), &pbmeeting.JoinMeetingReq{
 		MeetingID: "m_locked",
 		UserID:    "inv_1",
 	})
 	if err != nil || respTicket.LiveKit == nil || respTicket.LiveKit.Token == "" {
-		t.Fatalf("invite ticket should penetrate locked room, got err=%v", err)
+		t.Fatalf("current invitation did not admit its recipient: %v", err)
+	}
+	if _, _, err := srv.transitionCallState(context.Background(), invite.CallID, callrpc.CallStateCancelled); err != nil {
+		t.Fatal(err)
+	}
+	denied, err := srv.JoinMeeting(ctxWithOpUser("inv_1"), &pbmeeting.JoinMeetingReq{
+		MeetingID: "m_locked", UserID: "inv_1",
+	})
+	assertMeetingErrCode(t, err, servererrs.MeetingAuthCheckError)
+	if denied.LiveKit != nil {
+		t.Fatal("cancelled invitation still issued a ticket")
 	}
 }
 
@@ -343,14 +367,28 @@ func TestSecurity_GetMeetingToken_RequiresAdmissionAndRejectsIDOR(t *testing.T) 
 		t.Fatalf("host GetMeetingToken failed: %+v, err=%v", tokHost, err)
 	}
 
-	// 4. After JoinMeeting admits guest_1 into PersonalData, GetMeetingToken succeeds.
-	if _, err := srv.JoinMeeting(ctxWithOpUser("guest_1"), &pbmeeting.JoinMeetingReq{
+	joined, err := srv.JoinMeeting(ctxWithOpUser("guest_1"), &pbmeeting.JoinMeetingReq{
 		MeetingID: "m_1",
 		UserID:    "guest_1",
 		Password:  "p123456",
-	}); err != nil {
-		t.Fatalf("JoinMeeting failed: %v", err)
+	})
+	if err != nil || joined.LiveKit == nil || joined.LiveKit.Token != "tok_guest_1" {
+		t.Fatalf("password admission did not issue the initial ticket: %v", err)
 	}
+	if !slices.ContainsFunc(rtcFake.roomMeta.PersonalData, func(p *pbmeeting.PersonalData) bool {
+		return p.GetUserID() == "guest_1"
+	}) {
+		t.Fatal("fixture did not retain the guest's room settings")
+	}
+	// Without a bound login or live membership, stored room settings cannot authorize another ticket.
+	withoutSession, err := srv.GetMeetingToken(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingTokenReq{
+		MeetingID: "m_1", UserID: "guest_1",
+	})
+	assertMeetingErrCode(t, err, servererrs.MeetingAuthCheckError)
+	if withoutSession.LiveKit != nil {
+		t.Fatal("stored room settings authorized a ticket")
+	}
+	rtcFake.participants = []*lklivekit.ParticipantInfo{{Identity: "guest_1"}}
 	tokGuest, err := srv.GetMeetingToken(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingTokenReq{
 		MeetingID: "m_1",
 		UserID:    "guest_1",
@@ -358,6 +396,22 @@ func TestSecurity_GetMeetingToken_RequiresAdmissionAndRejectsIDOR(t *testing.T) 
 	if err != nil || tokGuest.LiveKit == nil || tokGuest.LiveKit.Token != "tok_guest_1" {
 		t.Fatalf("admitted guest GetMeetingToken failed: %+v, err=%v", tokGuest, err)
 	}
+	kicked, err := srv.RemoveParticipants(ctxWithOpUser("host_1"), &pbmeeting.RemoveMeetingParticipantsReq{MeetingID: "m_1", UserID: "host_1", ParticipantUserIDs: []string{"guest_1"}})
+	if err != nil || len(kicked.SuccessUserIDList) != 1 {
+		t.Fatal("kick failed", err)
+	}
+	for _, p := range rtcFake.roomMeta.PersonalData {
+		if p.GetUserID() == "guest_1" {
+			t.Fatal("personal data survived kick")
+		}
+	}
+	_, err = srv.GetMeetingToken(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingTokenReq{MeetingID: "m_1", UserID: "guest_1"})
+	assertMeetingErrCode(t, err, servererrs.MeetingAuthCheckError)
+
+	store.meetings["m_1"].InviteKeyConfirmationRequired = true
+	rtcFake.roomMeta.Detail.Info.CreatorDefinedMeeting.CoHostUSerID = []string{"guest_1"}
+	_, err = srv.GetMeetingToken(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingTokenReq{MeetingID: "m_1", UserID: "guest_1"})
+	assertMeetingErrCode(t, err, servererrs.MeetingAuthCheckError)
 }
 
 func TestSecurity_GetMeetingRedactsPasswordAndUpdateRequiresHost(t *testing.T) {
@@ -386,6 +440,15 @@ func TestSecurity_GetMeetingRedactsPasswordAndUpdateRequiresHost(t *testing.T) {
 	srv := newSecServer(store, rtcFake)
 
 	// Guest calling GetMeeting must NOT receive plaintext password.
+	_, err := srv.GetMeeting(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingReq{MeetingID: "m_2", UserID: "guest_1"})
+	if !errs.ErrRecordNotFound.Is(err) {
+		t.Fatalf("unauthorized meeting should be hidden: %v", err)
+	}
+	_, missing := srv.GetMeeting(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingReq{MeetingID: "absent"})
+	if missing == nil || missing.Error() != err.Error() {
+		t.Fatal("lookup disclosed existence")
+	}
+	store.meetings["m_2"].InviteeUserIDs = []string{"guest_1"}
 	guestResp, err := srv.GetMeeting(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingReq{
 		MeetingID: "m_2",
 		UserID:    "guest_1",
@@ -397,6 +460,10 @@ func TestSecurity_GetMeetingRedactsPasswordAndUpdateRequiresHost(t *testing.T) {
 		t.Fatalf("guest GetMeeting leaked password: %q", got)
 	}
 
+	listed, err := srv.GetMeetings(ctxWithOpUser("guest_1"), &pbmeeting.GetMeetingsReq{UserID: "guest_1", Status: []string{constant.Scheduled}})
+	if err != nil || len(listed.MeetingDetails) != 1 || listed.MeetingDetails[0].Info.CreatorDefinedMeeting.Password != "" {
+		t.Fatal("scheduled list failed password redaction", err)
+	}
 	// Host calling GetMeeting keeps password.
 	hostResp, err := srv.GetMeeting(ctxWithOpUser("host_1"), &pbmeeting.GetMeetingReq{
 		MeetingID: "m_2",
@@ -475,5 +542,54 @@ func TestSecurity_OperateRoomAllStream_MergesErrorsAndFiltersNotification(t *tes
 	ops := rtcFake.sentSystemMsgs[0].GetStreamOperateData().GetOperation()
 	if len(ops) != 1 || ops[0].UserID != "host_1" {
 		t.Fatalf("expected failed/missing users excluded from broadcast operations, got %+v", ops)
+	}
+}
+
+func TestCustomRepeatAndMissingMeetingInfo(t *testing.T) {
+	s := &meetingServer{}
+	ctx := ctxWithOpUser("host")
+	if _, err := s.BookMeeting(ctx, &pbmeeting.BookMeetingReq{}); err == nil {
+		t.Fatal("missing booking body")
+	}
+	if _, err := s.CreateImmediateMeeting(ctx, &pbmeeting.CreateImmediateMeetingReq{}); err == nil {
+		t.Fatal("missing create body")
+	}
+	for _, r := range []model.MeetingInfo{{Interval: 0, UintType: constant.UnitTypeDay}, {Interval: -1, UintType: constant.UnitTypeDay}, {Interval: 1, UintType: "unknown"}, {Interval: 1, UintType: constant.UnitTypeDay, RepeatDayOfWeek: []int32{7}}} {
+		r.TimeZone = "UTC"
+		r.RepeatType = constant.RepeatCustom
+		r.ScheduledTime = time.Now().Add(-time.Hour).Unix()
+		if s.nextMeetingTimestamp(ctx, &r) != 0 || s.IsTodayNeedMeeting(ctx, &r) {
+			t.Fatalf("invalid rule accepted: %+v", r)
+		}
+	}
+	today := int32(time.Now().UTC().Weekday())
+	r := model.MeetingInfo{TimeZone: "UTC", RepeatType: constant.RepeatCustom, Interval: 1, UintType: constant.UnitTypeWeek, RepeatDayOfWeek: []int32{today}}
+	if !s.IsTodayNeedMeeting(ctx, &r) {
+		t.Fatal("custom weekday missed")
+	}
+}
+
+type mixedCatalogRTC struct {
+	*secMeetingRtc
+	rooms []*lklivekit.Room
+}
+
+func (r mixedCatalogRTC) GetAllRooms(context.Context) ([]*lklivekit.Room, error) { return r.rooms, nil }
+func TestCatalogSkipsOnlyRoomWithoutOwner(t *testing.T) {
+	store := &secMeetingStorage{meetings: map[string]*model.MeetingInfo{}}
+	for _, id := range []string{"broken", "healthy"} {
+		store.meetings[id] = &model.MeetingInfo{MeetingID: id, CreatorUserID: "host_1", Status: constant.InProgress}
+	}
+	r := &secMeetingRtc{}
+	srv := newSecServer(store, r)
+	meta := &pbmeeting.MeetingMetadata{Detail: &pbmeeting.MeetingInfoSetting{Info: &pbmeeting.MeetingInfo{SystemGenerated: &pbmeeting.SystemGeneratedMeetingInfo{MeetingID: "healthy"}, CreatorDefinedMeeting: &pbmeeting.CreatorDefinedMeetingInfo{HostUserID: "host_1"}}}}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.meetingRtc = mixedCatalogRTC{r, []*lklivekit.Room{{Name: "broken"}, {Name: "healthy", Metadata: string(raw)}}}
+	rows, err := srv.getHostedInProgressMeetings(context.Background(), "host_1")
+	if err != nil || len(rows) != 1 || rows[0].Info.SystemGenerated.MeetingID != "healthy" {
+		t.Fatal("unrelated room blocked catalog", err)
 	}
 }

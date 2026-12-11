@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"github.com/gin-gonic/gin"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	kdisc "github.com/openimsdk/openmeeting-server/pkg/common/discoveryregister"
 	ginprom "github.com/openimsdk/openmeeting-server/pkg/common/ginprometheus"
@@ -31,6 +32,9 @@ type Config struct {
 }
 
 func Start(ctx context.Context, index int, config *Config) error {
+	if err := config.AdminAPI.EffectiveToken().ValidateSigningSecrets(); err != nil {
+		return err
+	}
 	apiPort, err := datautil.GetElemByIndex(config.AdminAPI.Api.Ports, index)
 	if err != nil {
 		return err
@@ -48,25 +52,35 @@ func Start(ctx context.Context, index int, config *Config) error {
 		return errs.WrapMsg(err, "failed to register discovery service")
 	}
 
-	var (
-		netDone = make(chan struct{}, 1)
-		netErr  error
-	)
+	var promMiddleware []gin.HandlerFunc
+	var metricsSrv *http.Server
+	if config.AdminAPI.Prometheus.Enable {
+		p := ginprom.NewPrometheus("app", prommetrics.GetGinCusMetrics("AdminApi"))
+		promMiddleware = append(promMiddleware, p.HandlerFunc())
+		metricsSrv = p.NewMetricsServer(fmt.Sprintf(":%d", prometheusPort))
+	}
 
-	router, err := newAdminGinRouter(ctx, client, config)
+	router, cleanup, err := newAdminGinRouter(ctx, client, config, promMiddleware...)
 	if err != nil {
+		client.Close()
 		return err
 	}
-	if config.AdminAPI.Prometheus.Enable {
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+		if client != nil {
+			client.Close()
+		}
+	}()
+
+	errCh := make(chan error, 2)
+	if metricsSrv != nil {
 		go func() {
-			p := ginprom.NewPrometheus("app", prommetrics.GetGinCusMetrics("AdminApi"))
-			p.SetListenAddress(fmt.Sprintf(":%d", prometheusPort))
-			if err = p.Use(router); err != nil && err != http.ErrServerClosed {
-				netErr = errs.WrapMsg(err, fmt.Sprintf("prometheus start err: %d", prometheusPort))
-				netDone <- struct{}{}
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				errCh <- errs.WrapMsg(err, fmt.Sprintf("prometheus start err: %d", prometheusPort))
 			}
 		}()
-
 	}
 	address := net.JoinHostPort(network.GetListenIP(config.AdminAPI.Api.ListenIP), strconv.Itoa(apiPort))
 
@@ -78,29 +92,29 @@ func Start(ctx context.Context, index int, config *Config) error {
 	}
 	log.CInfo(ctx, "Admin API server is initializing", "address", address, "apiPort", apiPort, "prometheusPort", prometheusPort)
 	go func() {
-		err = server.ListenAndServe()
-		if err != nil && err != http.ErrServerClosed {
-			netErr = errs.WrapMsg(err, fmt.Sprintf("admin api start err: %s", server.Addr))
-			netDone <- struct{}{}
-
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- errs.WrapMsg(err, fmt.Sprintf("admin api start err: %s", server.Addr))
 		}
 	}()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 
+	var exitErr error
 	select {
 	case <-sigs:
 		program.SIGTERMExit()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		err := server.Shutdown(shutdownCtx)
-		if err != nil {
-			return errs.WrapMsg(err, "shutdown err")
-		}
-	case <-netDone:
-		close(netDone)
-		return netErr
+	case exitErr = <-errCh:
 	}
-	return nil
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil && exitErr == nil {
+		exitErr = errs.WrapMsg(err, "shutdown err")
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil && exitErr == nil {
+			exitErr = errs.WrapMsg(err, "prometheus shutdown err")
+		}
+	}
+	return exitErr
 }

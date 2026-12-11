@@ -69,7 +69,7 @@ services:
     image: "${LIVEKIT_IMAGE}"
     container_name: livekit
     ports:
-      - "17880:7880"
+      - "127.0.0.1:17883:7880"
       - "17881:7881"
       - "17882:7882/udp"
     volumes:

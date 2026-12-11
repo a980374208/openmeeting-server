@@ -28,6 +28,12 @@ var (
 	ErrUserAccountNotFoundErr = errs.NewCodeError(NotFoundAccountErr, "NotFoundAccountErr")
 	ErrUserTokenNotFoundErr   = errs.NewCodeError(NotFoundUserTokenErr, "NotFoundUserTokenErr")
 	ErrKickOffMeeting         = errs.NewCodeError(KickOffMeetingError, "KickOffMeetingError")
+	ErrRefreshTokenInvalid    = errs.NewCodeError(RefreshTokenInvalidError, "RefreshTokenInvalidError")
+	ErrAccountDisabled        = errs.NewCodeError(AccountDisabledError, "AccountDisabledError")
+	ErrPasswordChanged        = errs.NewCodeError(PasswordChangedError, "PasswordChangedError")
+	ErrSessionRevoked         = errs.NewCodeError(SessionRevokedError, "SessionRevokedError")
+	ErrRefreshTokenExpired    = errs.NewCodeError(RefreshTokenExpiredError, "RefreshTokenExpiredError")
+	ErrRefreshTokenReuse      = errs.NewCodeError(RefreshTokenReuseError, "RefreshTokenReuseError")
 
 	ErrMeetingUserLimit          = errs.NewCodeError(MeetingUserLimitError, "MeetingUserLimitError")
 	ErrMeetingPasswordNotMatch   = errs.NewCodeError(MeetingPasswordError, "MeetingPasswordError")

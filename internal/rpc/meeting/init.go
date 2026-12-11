@@ -2,7 +2,7 @@ package meeting
 
 import (
 	"context"
-	"sync"
+	"errors"
 	"github.com/openimsdk/openmeeting-server/pkg/agentrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/callrpc"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
@@ -25,6 +25,10 @@ import (
 	"github.com/openimsdk/tools/log"
 	goredis "github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
+	"net"
+	"net/http"
+	"sync"
+	"time"
 )
 
 type meetingServer struct {
@@ -41,6 +45,16 @@ type meetingServer struct {
 	agentLockMu           sync.Mutex
 	agentRoomLocks        map[string]*keyedMutexEntry
 	agentPendingClaims    map[string]pendingAgentClaim
+	soloMu                sync.Mutex
+	soloSince             map[string]int64
+	webhookMu             sync.Mutex
+	webhookSeen           map[string]int64
+	webhookLastTS         map[string]webhookSeqMarker
+}
+
+type webhookSeqMarker struct {
+	ts    int64
+	event string
 }
 
 type Config struct {
@@ -78,12 +92,36 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 	meetingCache := redis.NewMeeting(rdb, meetingDB, redis.GetDefaultOpt())
 	database := controller.NewMeeting(meetingDB, meetingCache, mgoCli.GetTx())
 	meetingRtc := livekit.NewLiveKit(&config.Rtc)
+	if config.Rtc.SignalListen != "" {
+		protected, err := livekit.NewProtectedLiveKit(&config.Rtc, rdb)
+		if err != nil {
+			return err
+		}
+		listener, err := net.Listen("tcp", config.Rtc.SignalListen)
+		if err != nil {
+			return err
+		}
+		signal := &http.Server{Handler: protected, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := signal.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.ZError(ctx, "LiveKit signaling listener failed", err)
+			}
+		}()
+		go func() { <-ctx.Done(); _ = signal.Close() }()
+		meetingRtc = protected
+	}
 
 	user := userfind.NewMeeting(client, config.Share.RpcRegisterName.User)
 	contactClient := userfind.NewContactDirectoryClient(client, config.Share.RpcRegisterName.User)
 
 	// init rpc client here
 	userRpc := rpcclient.NewUser(user)
+
+	go func() {
+		<-ctx.Done()
+		_ = rdb.Close()
+		_ = mgoCli.GetDB().Client().Disconnect(context.Background())
+	}()
 
 	u := &meetingServer{
 		meetingStorageHandler: database,
@@ -98,7 +136,9 @@ func Start(ctx context.Context, config *Config, client registry.SvcDiscoveryRegi
 		pushDispatcher:        pushDispatcher,
 		agentRoomLocks:        make(map[string]*keyedMutexEntry),
 		agentPendingClaims:    make(map[string]pendingAgentClaim),
+		soloSince:             make(map[string]int64),
 	}
+	go u.runMeetingStatusPatrol(ctx)
 	pbmeeting.RegisterMeetingServiceServer(server, u)
 	agentrpc.RegisterAgentTokenServiceServer(server, u)
 	callrpc.RegisterCallSignalingServiceServer(server, u)

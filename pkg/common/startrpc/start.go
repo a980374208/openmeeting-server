@@ -113,8 +113,7 @@ func Start[T any](ctx context.Context, discovery *config2.Discovery, prometheusC
 	}
 
 	var (
-		netDone       = make(chan struct{}, 2)
-		netErr        error
+		errCh         = make(chan error, 2)
 		httpServerPtr atomic.Pointer[http.Server]
 	)
 
@@ -130,44 +129,40 @@ func Start[T any](ctx context.Context, discovery *config2.Discovery, prometheusC
 			}
 			httpServerPtr.Store(hs)
 			if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				netErr = errs.WrapMsg(err, "prometheus start err", hs.Addr)
-				netDone <- struct{}{}
+				errCh <- errs.WrapMsg(err, "prometheus start err", hs.Addr)
 			}
 		}
 	}()
 
 	go func() {
-		err := srv.Serve(listener)
-		if err != nil {
-			netErr = errs.WrapMsg(err, "rpc start err: ", rpcTcpAddr)
-			netDone <- struct{}{}
+		if err := srv.Serve(listener); err != nil {
+			errCh <- errs.WrapMsg(err, "rpc start err: ", rpcTcpAddr)
 		}
 	}()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+	var exitErr error
 	select {
 	case <-sigs:
 		program.SIGTERMExit()
-		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := gracefulStopWithCtx(stopCtx, srv.GracefulStop)
-		cancel()
-		if err != nil {
-			return err
-		}
-		if hs := httpServerPtr.Load(); hs != nil {
-			httpCtx, httpCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			err = hs.Shutdown(httpCtx)
-			httpCancel()
-			if err != nil {
-				return errs.WrapMsg(err, "shutdown err")
-			}
-		}
-		return nil
-	case <-netDone:
-		close(netDone)
-		return netErr
+	case exitErr = <-errCh:
 	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	stopErr := gracefulStopWithCtx(stopCtx, srv.GracefulStop)
+	cancel()
+	if stopErr != nil && exitErr == nil {
+		exitErr = stopErr
+	}
+	if hs := httpServerPtr.Load(); hs != nil {
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownErr := hs.Shutdown(httpCtx)
+		httpCancel()
+		if shutdownErr != nil && exitErr == nil {
+			exitErr = errs.WrapMsg(shutdownErr, "shutdown err")
+		}
+	}
+	return exitErr
 }
 
 func gracefulStopWithCtx(ctx context.Context, f func()) error {

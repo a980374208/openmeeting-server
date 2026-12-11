@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
+	"github.com/openimsdk/openmeeting-server/pkg/common/inflight"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 )
 
@@ -50,6 +51,7 @@ type FCMProvider struct {
 	httpClient   *http.Client
 
 	mu          sync.Mutex
+	tokenFlight inflight.Group[string]
 	accessToken string
 	expiresAt   time.Time
 }
@@ -134,6 +136,9 @@ func (p *FCMProvider) Name() string {
 }
 
 func (p *FCMProvider) getAccessToken(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	p.mu.Lock()
 	if p.accessToken != "" && time.Now().Add(60*time.Second).Before(p.expiresAt) {
 		tok := p.accessToken
@@ -142,70 +147,83 @@ func (p *FCMProvider) getAccessToken(ctx context.Context) (string, error) {
 	}
 	p.mu.Unlock()
 
-	now := time.Now()
-	headerJSON, _ := json.Marshal(map[string]string{
-		"alg": "RS256",
-		"typ": "JWT",
+	return p.tokenFlight.Do("oauth", func() (string, error) {
+		p.mu.Lock()
+		if p.accessToken != "" && time.Now().Add(60*time.Second).Before(p.expiresAt) {
+			tok := p.accessToken
+			p.mu.Unlock()
+			return tok, nil
+		}
+		p.mu.Unlock()
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		now := time.Now()
+		headerJSON, _ := json.Marshal(map[string]string{
+			"alg": "RS256",
+			"typ": "JWT",
+		})
+		claimsJSON, _ := json.Marshal(map[string]any{
+			"iss":   p.clientEmail,
+			"sub":   p.clientEmail,
+			"scope": fcmMessagingScope,
+			"aud":   p.tokenURI,
+			"iat":   now.Unix(),
+			"exp":   now.Add(time.Hour).Unix(),
+		})
+
+		unsigned := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+		digest := sha256.Sum256([]byte(unsigned))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, p.privateKey, crypto.SHA256, digest[:])
+		if err != nil {
+			return "", fmt.Errorf("sign fcm oauth assertion: %w", err)
+		}
+		assertion := unsigned + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+		form := url.Values{}
+		form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+		form.Set("assertion", assertion)
+
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.tokenURI, strings.NewReader(form.Encode()))
+		if err != nil {
+			return "", fmt.Errorf("create oauth token request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		resp, err := p.httpClient.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("exchange fcm oauth token: %w", err)
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponseBytes))
+		if err != nil {
+			return "", fmt.Errorf("read fcm oauth token response: %w", err)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("fcm oauth token endpoint returned status=%d", resp.StatusCode)
+		}
+
+		var tokenResp struct {
+			AccessToken string `json:"access_token"`
+			ExpiresIn   int64  `json:"expires_in"`
+		}
+		if err := json.Unmarshal(body, &tokenResp); err != nil || tokenResp.AccessToken == "" {
+			return "", fmt.Errorf("invalid fcm oauth token response")
+		}
+
+		expiresIn := tokenResp.ExpiresIn
+		if expiresIn <= 0 {
+			expiresIn = 3600
+		}
+
+		p.mu.Lock()
+		p.accessToken = tokenResp.AccessToken
+		p.expiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second)
+		p.mu.Unlock()
+		return tokenResp.AccessToken, nil
 	})
-	claimsJSON, _ := json.Marshal(map[string]any{
-		"iss":   p.clientEmail,
-		"sub":   p.clientEmail,
-		"scope": fcmMessagingScope,
-		"aud":   p.tokenURI,
-		"iat":   now.Unix(),
-		"exp":   now.Add(time.Hour).Unix(),
-	})
-
-	unsigned := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
-	digest := sha256.Sum256([]byte(unsigned))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, p.privateKey, crypto.SHA256, digest[:])
-	if err != nil {
-		return "", fmt.Errorf("sign fcm oauth assertion: %w", err)
-	}
-	assertion := unsigned + "." + base64.RawURLEncoding.EncodeToString(sig)
-
-	form := url.Values{}
-	form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
-	form.Set("assertion", assertion)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.tokenURI, strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", fmt.Errorf("create oauth token request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("exchange fcm oauth token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponseBytes))
-	if err != nil {
-		return "", fmt.Errorf("read fcm oauth token response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("fcm oauth token endpoint returned status=%d", resp.StatusCode)
-	}
-
-	var tokenResp struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
-	}
-	if err := json.Unmarshal(body, &tokenResp); err != nil || tokenResp.AccessToken == "" {
-		return "", fmt.Errorf("invalid fcm oauth token response")
-	}
-
-	expiresIn := tokenResp.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = 3600
-	}
-
-	p.mu.Lock()
-	p.accessToken = tokenResp.AccessToken
-	p.expiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second)
-	p.mu.Unlock()
-	return tokenResp.AccessToken, nil
 }
 
 type fcmErrorEnvelope struct {
@@ -223,10 +241,6 @@ type fcmErrorEnvelope struct {
 func (p *FCMProvider) Send(ctx context.Context, target *model.PushDeviceToken, msg WakePayload) SendResult {
 	if target == nil || strings.TrimSpace(target.Token) == "" {
 		return SendResult{TokenInvalid: true, Err: fmt.Errorf("fcm empty target token")}
-	}
-	accessToken, err := p.getAccessToken(ctx)
-	if err != nil {
-		return SendResult{Err: err}
 	}
 
 	ttlSec := defaultFCMTTLSec
@@ -262,35 +276,48 @@ func (p *FCMProvider) Send(ctx context.Context, target *model.PushDeviceToken, m
 	}
 
 	endpoint := fmt.Sprintf("%s/v1/projects/%s/messages:send", p.endpointBase, url.PathEscape(p.projectID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqPayload))
-	if err != nil {
-		return SendResult{Err: fmt.Errorf("create fcm send request: %w", err)}
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return SendResult{Err: fmt.Errorf("send fcm request: %w", err)}
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponseBytes))
-	if err != nil {
-		return SendResult{Err: fmt.Errorf("read fcm response: %w", err)}
-	}
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return SendResult{Delivered: true, ProviderCode: strconv.Itoa(resp.StatusCode)}
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		p.mu.Lock()
-		if p.accessToken == accessToken {
-			p.accessToken = ""
-			p.expiresAt = time.Time{}
+	var (
+		statusCode int
+		bodyBytes  []byte
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		accessToken, err := p.getAccessToken(ctx)
+		if err != nil {
+			return SendResult{Err: err}
 		}
-		p.mu.Unlock()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqPayload))
+		if err != nil {
+			return SendResult{Err: fmt.Errorf("create fcm send request: %w", err)}
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := p.httpClient.Do(req)
+		if err != nil {
+			return SendResult{Err: fmt.Errorf("send fcm request: %w", err)}
+		}
+		statusCode = resp.StatusCode
+		bodyBytes, err = io.ReadAll(io.LimitReader(resp.Body, maxProviderResponseBytes))
+		_ = resp.Body.Close()
+		if err != nil {
+			return SendResult{Err: fmt.Errorf("read fcm response: %w", err)}
+		}
+
+		if statusCode >= 200 && statusCode < 300 {
+			return SendResult{Delivered: true, ProviderCode: strconv.Itoa(statusCode)}
+		}
+		if statusCode == http.StatusUnauthorized {
+			p.mu.Lock()
+			if p.accessToken == accessToken {
+				p.accessToken = ""
+				p.expiresAt = time.Time{}
+			}
+			p.mu.Unlock()
+			if attempt == 0 {
+				continue
+			}
+		}
+		break
 	}
 
 	var errEnv fcmErrorEnvelope
@@ -298,7 +325,7 @@ func (p *FCMProvider) Send(ctx context.Context, target *model.PushDeviceToken, m
 		_ = json.Unmarshal(bodyBytes, &errEnv)
 	}
 	providerCode := errEnv.Error.Status
-	tokenInvalid := resp.StatusCode == http.StatusNotFound ||
+	tokenInvalid := statusCode == http.StatusNotFound ||
 		strings.EqualFold(errEnv.Error.Status, "UNREGISTERED")
 	for _, d := range errEnv.Error.Details {
 		if strings.EqualFold(d.ErrorCode, "UNREGISTERED") ||
@@ -312,13 +339,13 @@ func (p *FCMProvider) Send(ctx context.Context, target *model.PushDeviceToken, m
 		tokenInvalid = true
 	}
 	if providerCode == "" {
-		providerCode = strconv.Itoa(resp.StatusCode)
+		providerCode = strconv.Itoa(statusCode)
 	}
 
 	return SendResult{
 		Delivered:    false,
 		TokenInvalid: tokenInvalid,
 		ProviderCode: providerCode,
-		Err:          fmt.Errorf("fcm rejected status=%d code=%s", resp.StatusCode, providerCode),
+		Err:          fmt.Errorf("fcm rejected status=%d code=%s", statusCode, providerCode),
 	}
 }
