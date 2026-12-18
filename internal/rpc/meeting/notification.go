@@ -112,7 +112,7 @@ func (s *meetingServer) notifyKickOffMeetingInfo2Client(ctx context.Context, roo
 	kickOffData := &pbmeeting.KickOffMeetingData{
 		UserID:     UserID,
 		Nickname:   userInfo.Nickname,
-		ReasonCode: reasonCode,
+		ReasonCode: reasonCode.Enum(),
 		Reason:     Reason,
 	}
 

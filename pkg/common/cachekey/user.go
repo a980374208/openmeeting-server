@@ -17,7 +17,6 @@ package cachekey
 const (
 	UserInfoKey             = "USER_INFO:"
 	UserAccountInfoKey      = "USER_ACCOUNT_INFO:"
-	UserTokenKey            = "USER_TOKEN:"
 	UserGlobalRecvMsgOptKey = "USER_GLOBAL_RECV_MSG_OPT_KEY:"
 	GenerateUserIDKey       = "GENERATE_USER_ID_KEY"
 )
@@ -28,10 +27,6 @@ func GetUserInfoKey(userID string) string {
 
 func GetUserAccountInfoKey(account string) string {
 	return UserAccountInfoKey + account
-}
-
-func GetUserTokenKey(userID string) string {
-	return UserTokenKey + userID
 }
 
 func GetGenerateUserIDKey() string {

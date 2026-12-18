@@ -16,7 +16,6 @@ package controller
 
 import (
 	"context"
-	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/tools/db/tx"
@@ -33,16 +32,6 @@ type User interface {
 	Create(ctx context.Context, users []*model.User) (err error) //1
 	// GetByAccount Get user by account
 	GetByAccount(ctx context.Context, account string) (*model.User, error)
-
-	// StoreToken cache in storage
-	StoreToken(ctx context.Context, userID, userToken string) error
-	StoreTokenWithTTL(ctx context.Context, userID, userToken string, ttl time.Duration) error
-
-	// GetToken get cache from storage
-	GetToken(ctx context.Context, userID string) (string, error)
-
-	// ClearUserToken clear cache from storage
-	ClearUserToken(ctx context.Context, userID string) error
 
 	// GenerateUserID generate a unique user id
 	GenerateUserID(ctx context.Context) (string, error)
@@ -112,26 +101,6 @@ func (u *UserStorageManager) GetByAccount(ctx context.Context, account string) (
 		err = errs.ErrRecordNotFound.WrapMsg("account not found: ", account)
 	}
 	return
-}
-
-func (u *UserStorageManager) StoreToken(ctx context.Context, userID, userToken string) error {
-	return u.cache.CacheUserToken(ctx, userID, userToken)
-}
-
-func (u *UserStorageManager) StoreTokenWithTTL(ctx context.Context, userID, userToken string, ttl time.Duration) error {
-	return u.cache.CacheUserTokenWithTTL(ctx, userID, userToken, ttl)
-}
-
-func (u *UserStorageManager) GetToken(ctx context.Context, userID string) (string, error) {
-	token, err := u.cache.GetUserToken(ctx, userID)
-	if err != nil {
-		return "", errs.Wrap(err)
-	}
-	return token, nil
-}
-
-func (u *UserStorageManager) ClearUserToken(ctx context.Context, userID string) error {
-	return u.cache.ClearUserToken(ctx, userID)
 }
 
 type userIDGenerator interface {

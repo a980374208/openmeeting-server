@@ -21,7 +21,7 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/constant"
-	pbuser "github.com/openimsdk/protocol/openmeeting/user"
+	"github.com/openimsdk/tools/errs"
 	redis "github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 )
@@ -63,7 +63,7 @@ func TestMWCheckTokenAndWS503IsolationAndSessionHeaders(t *testing.T) {
 	}
 
 	fakeSC := &fakeSessionAuthClient{}
-	mwApi := NewWithSession(pbuser.UserClient(nil), fakeSC, tok, nil, config.TokenConfig{})
+	mwApi := NewWithSession(fakeSC, tok, nil, config.TokenConfig{})
 
 	r := gin.New()
 	r.GET("/api/ping", mwApi.CheckToken, func(c *gin.Context) {
@@ -100,6 +100,27 @@ func TestMWCheckTokenAndWS503IsolationAndSessionHeaders(t *testing.T) {
 	_ = json.Unmarshal(wOK.Body.Bytes(), &body)
 	if body["sessionID"] != "sess_win" || body["deviceID"] != "dev_win" || body["platform"] != "windows" {
 		t.Fatalf("unexpected bound session context: %+v", body)
+	}
+
+	sessionless, _, err := tok.CreateAccessToken(token.AccessClaims{UserID: "10000"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/ping", "/ws/events"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("token", sessionless)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if path == "/ws/events" {
+			if w.Code != http.StatusUnauthorized {
+				t.Fatal("WS accepted sessionless token")
+			}
+		} else {
+			var rejection struct{ ErrCode int }
+			if json.Unmarshal(w.Body.Bytes(), &rejection) != nil || rejection.ErrCode == 0 {
+				t.Fatal("HTTP accepted sessionless token")
+			}
+		}
 	}
 
 	// 2. Expired Access Token on /ws/events -> HTTP 401 token_expired.
@@ -184,7 +205,7 @@ func TestRevokedSessionRedisHotPath(t *testing.T) {
 	sc := cacheRedis.NewSession(r, "test")
 	store := controller.NewSession(revokedSessionDB{}, sc)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	m := NewWithSession(nil, nil, nil, r, config.TokenConfig{})
+	m := NewWithSession(nil, nil, r, config.TokenConfig{})
 	if err := store.SyncUserEpochCache(c, "owner", 1, model.UserStatusActive, time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -235,10 +256,14 @@ func TestValidateSessionDeduplicatesConcurrentAck(t *testing.T) {
 	}
 	if err := sc.SetSessionCache(c, "sid_ack", &cache.SessionCacheEntry{
 		UserID:          "u_ack",
+		DeviceID:        "dev_ack",
+		Platform:        "windows",
+		PlatformGroup:   "desktop",
 		TokenVersion:    3,
 		CurrentVerAcked: false,
 		AuthEpoch:       1,
 		Status:          model.SessionStatusActive,
+		ExpiresAtMs:     time.Now().Add(time.Hour).UnixMilli(),
 	}, time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +272,7 @@ func TestValidateSessionDeduplicatesConcurrentAck(t *testing.T) {
 		ackStarted:            make(chan struct{}),
 		ackRelease:            make(chan struct{}),
 	}
-	m := NewWithSession(nil, ackCli, nil, r, config.TokenConfig{})
+	m := NewWithSession(ackCli, nil, r, config.TokenConfig{})
 	claims := &token.AccessClaims{UserID: "u_ack", SessionID: "sid_ack", TokenVersion: 3, AuthEpoch: 1}
 
 	if _, err := m.validateSession(c, claims, ""); err != nil {
@@ -264,5 +289,147 @@ func TestValidateSessionDeduplicatesConcurrentAck(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if got := atomic.LoadInt32(&ackCli.ackCount); got != 1 {
 		t.Fatalf("expected 1 coalesced AckSessionVersion call, got %d", got)
+	}
+}
+
+type legacySessionDB struct {
+	database.Session
+	created []*model.UserSession
+}
+
+func (d *legacySessionDB) Create(_ context.Context, session *model.UserSession) error {
+	cp := *session
+	d.created = append(d.created, &cp)
+	return nil
+}
+
+func assertMWCode(t *testing.T, err error, want int) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error code %d, got nil", want)
+	}
+	ce, ok := errs.Unwrap(err).(errs.CodeError)
+	if !ok || ce.Code() != want {
+		t.Fatalf("expected error code %d, got %v", want, err)
+	}
+}
+
+func TestRedisHotPathRejectsLegacySessionsAndExpiryBoundaries(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := sessionRedisCommands{values: map[string]string{}}
+	sc := cacheRedis.NewSession(r, "test")
+	db := &legacySessionDB{}
+	store := controller.NewSession(db, sc)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	m := NewWithSession(nil, nil, r, config.TokenConfig{})
+
+	if err := store.SyncUserEpochCache(c, "u_leg", 1, model.UserStatusActive, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMs := time.Now().UnixMilli()
+	futureExpMs := nowMs + int64(time.Hour/time.Millisecond)
+
+	// Verify controller.Create persists LegacySingleToken into Redis cache and mw hot path rejects it.
+	legacyFlagSess := &model.UserSession{
+		SessionID:         "sid_legacy_flag",
+		UserID:            "u_leg",
+		DeviceID:          "dev_normal",
+		Platform:          "windows",
+		PlatformGroup:     "desktop",
+		LegacySingleToken: true,
+		TokenVersion:      1,
+		CurrentVerAcked:   true,
+		UserAuthEpoch:     1,
+		Status:            model.SessionStatusActive,
+		ExpiresAtMs:       futureExpMs,
+	}
+	if err := store.Create(c, legacyFlagSess, time.Hour); err != nil {
+		t.Fatalf("store.Create failed: %v", err)
+	}
+	_, err := m.validateSessionAt(c, &token.AccessClaims{
+		UserID: "u_leg", SessionID: legacyFlagSess.SessionID, TokenVersion: 1, AuthEpoch: 1,
+	}, "", nowMs)
+	assertMWCode(t, err, servererrs.SessionRevokedError)
+
+	// Direct Redis cache negative cases for legacy metadata shapes.
+	for _, tc := range []struct {
+		name  string
+		sid   string
+		entry *cache.SessionCacheEntry
+	}{
+		{
+			name: "empty_device_id",
+			sid:  "sid_empty_dev",
+			entry: &cache.SessionCacheEntry{
+				UserID: "u_leg", DeviceID: " ", Platform: "windows", PlatformGroup: "desktop",
+				TokenVersion: 1, AuthEpoch: 1, Status: model.SessionStatusActive, ExpiresAtMs: futureExpMs,
+			},
+		},
+		{
+			name: "legacy_device_prefix",
+			sid:  "sid_leg_dev",
+			entry: &cache.SessionCacheEntry{
+				UserID: "u_leg", DeviceID: "legacy_1234", Platform: "windows", PlatformGroup: "desktop",
+				TokenVersion: 1, AuthEpoch: 1, Status: model.SessionStatusActive, ExpiresAtMs: futureExpMs,
+			},
+		},
+		{
+			name: "legacy_platform",
+			sid:  "sid_leg_plat",
+			entry: &cache.SessionCacheEntry{
+				UserID: "u_leg", DeviceID: "dev_ok", Platform: "legacy", PlatformGroup: "desktop",
+				TokenVersion: 1, AuthEpoch: 1, Status: model.SessionStatusActive, ExpiresAtMs: futureExpMs,
+			},
+		},
+		{
+			name: "legacy_platform_group",
+			sid:  "sid_leg_pg",
+			entry: &cache.SessionCacheEntry{
+				UserID: "u_leg", DeviceID: "dev_ok", Platform: "windows", PlatformGroup: "Legacy",
+				TokenVersion: 1, AuthEpoch: 1, Status: model.SessionStatusActive, ExpiresAtMs: futureExpMs,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := sc.SetSessionCache(c, tc.sid, tc.entry, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			_, err := m.validateSessionAt(c, &token.AccessClaims{
+				UserID: "u_leg", SessionID: tc.sid, TokenVersion: 1, AuthEpoch: 1,
+			}, "", nowMs)
+			assertMWCode(t, err, servererrs.SessionRevokedError)
+		})
+	}
+
+	// Expiry boundary tests on Redis hot path: ExpiresAtMs == 0 and ExpiresAtMs == nowMs rejected; nowMs+1 accepted.
+	for _, tc := range []struct {
+		name      string
+		expMs     int64
+		checkAtMs int64
+		wantErr   bool
+	}{
+		{name: "zero_expiry_rejected", expMs: 0, checkAtMs: nowMs, wantErr: true},
+		{name: "exact_expiry_rejected", expMs: nowMs, checkAtMs: nowMs, wantErr: true},
+		{name: "before_expiry_accepted", expMs: nowMs + 1, checkAtMs: nowMs, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sid := "sid_" + tc.name
+			if err := sc.SetSessionCache(c, sid, &cache.SessionCacheEntry{
+				UserID: "u_leg", DeviceID: "dev_modern", Platform: "windows", PlatformGroup: "desktop",
+				TokenVersion: 1, CurrentVerAcked: true, AuthEpoch: 1, Status: model.SessionStatusActive,
+				ExpiresAtMs: tc.expMs,
+			}, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			_, err := m.validateSessionAt(c, &token.AccessClaims{
+				UserID: "u_leg", SessionID: sid, TokenVersion: 1, AuthEpoch: 1,
+			}, "", tc.checkAtMs)
+			if tc.wantErr {
+				assertMWCode(t, err, servererrs.RefreshTokenExpiredError)
+			} else if err != nil {
+				t.Fatalf("expected acceptance before expiry, got %v", err)
+			}
+		})
 	}
 }

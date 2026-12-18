@@ -72,9 +72,6 @@ func NewUserMongo(db *mongo.Database) (database.User, error) {
 		coll:     coll,
 		metaColl: db.Collection("user_meta"),
 	}
-	purgeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	m.purgeLegacyUserIDSearchTokens(purgeCtx)
 	return m, nil
 }
 
@@ -183,7 +180,7 @@ func (u *UserMgo) UpsertByAccount(ctx context.Context, user *model.User) error {
 }
 
 // SearchByPrefix performs ReDoS-safe anchored prefix search on search_tokens
-// (falling back to escaped nickname/account prefix for legacy rows without tokens).
+// using only the normalized prefix index.
 func (u *UserMgo) SearchByPrefix(ctx context.Context, keyword string, deptID string, restrictUserIDs []string, offset, limit int64) ([]*model.User, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
@@ -209,13 +206,7 @@ func (u *UserMgo) SearchByPrefix(ctx context.Context, keyword string, deptID str
 	}
 	if kw != "" {
 		anchored := primitive.Regex{Pattern: "^" + regexp.QuoteMeta(kw), Options: ""}
-		anchoredCI := primitive.Regex{Pattern: "^" + regexp.QuoteMeta(kw), Options: "i"}
-		filter["$or"] = []bson.M{
-			{"search_tokens": anchored},
-			{"nickname": anchoredCI},
-			{"account": anchoredCI},
-			{"employee_no": anchoredCI},
-		}
+		filter["search_tokens"] = anchored
 	}
 	total, err := u.coll.CountDocuments(ctx, filter)
 	if err != nil {
@@ -314,34 +305,6 @@ func (u *UserMgo) UpdateStatusAndBumpEpoch(ctx context.Context, userID string, s
 		return 0, errs.Wrap(err)
 	}
 	return updated.AuthEpoch, nil
-}
-
-func (u *UserMgo) purgeLegacyUserIDSearchTokens(ctx context.Context) {
-	filter := bson.M{
-		"user_id":         bson.M{"$type": "string", "$gt": ""},
-		"search_tokens.0": bson.M{"$exists": true},
-		"$expr": bson.M{
-			"$in": bson.A{
-				bson.M{"$toLower": "$user_id"},
-				bson.M{"$cond": bson.A{bson.M{"$isArray": "$search_tokens"}, "$search_tokens", bson.A{}}},
-			},
-		},
-	}
-	users, err := mongoutil.Find[*model.User](ctx, u.coll, filter)
-	if err != nil || len(users) == 0 {
-		return
-	}
-	for _, user := range users {
-		remove := model.LegacyUserIDTokensToStrip(user)
-		if len(remove) == 0 {
-			continue
-		}
-		_, _ = u.coll.UpdateOne(
-			ctx,
-			bson.M{"user_id": user.UserID},
-			bson.M{"$pullAll": bson.M{"search_tokens": remove}},
-		)
-	}
 }
 
 const userIDSeqDocID = "user_id_seq"

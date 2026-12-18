@@ -15,7 +15,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -25,7 +24,7 @@ import (
 	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
-	"github.com/openimsdk/protocol/constant"
+
 	"github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/a2r"
 	"github.com/openimsdk/tools/apiresp"
@@ -36,10 +35,6 @@ type UserApi struct {
 	Client        user.UserClient
 	SessionClient sessionrpc.SessionAuthServiceClient
 	RefreshLimit  *apiMw.DualBucketLimiter
-}
-
-func NewUserApi(client user.UserClient) *UserApi {
-	return &UserApi{Client: client}
 }
 
 func NewUserApiWithSession(client user.UserClient, sessionClient sessionrpc.SessionAuthServiceClient, refreshLimit *apiMw.DualBucketLimiter) *UserApi {
@@ -55,7 +50,7 @@ const maxAuthRequestBodyBytes int64 = 64 << 10
 func (u *UserApi) UserLogin(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAuthRequestBodyBytes)
 	if u.SessionClient == nil {
-		a2r.Call(user.UserClient.UserLogin, u.Client, c)
+		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
 		return
 	}
 	rawBody, err := io.ReadAll(c.Request.Body)
@@ -66,6 +61,10 @@ func (u *UserApi) UserLogin(c *gin.Context) {
 	var req sessionrpc.LoginWithSessionReq
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		return
+	}
+	if strings.TrimSpace(req.DeviceID) == "" {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("deviceID required"))
 		return
 	}
 	req.ClientIP = c.ClientIP()
@@ -109,6 +108,10 @@ func (u *UserApi) RefreshToken(c *gin.Context) {
 			return
 		}
 	}
+	if strings.TrimSpace(req.DeviceID) == "" {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("deviceID required"))
+		return
+	}
 	req.ClientIP = c.ClientIP()
 	resp, err := u.SessionClient.RefreshToken(c, &req)
 	if err != nil {
@@ -120,7 +123,7 @@ func (u *UserApi) RefreshToken(c *gin.Context) {
 
 func (u *UserApi) ListUserSessions(c *gin.Context) {
 	if u.SessionClient == nil {
-		apiresp.GinSuccess(c, &sessionrpc.ListUserSessionsResp{Sessions: []sessionrpc.SessionDTO{}})
+		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
 		return
 	}
 	resp, err := u.SessionClient.ListUserSessions(c, &sessionrpc.ListUserSessionsReq{
@@ -186,28 +189,12 @@ func (u *UserApi) UpdateUserPassword(c *gin.Context) {
 		apiresp.GinSuccess(c, resp)
 		return
 	}
-	req := user.UpdateUserPasswordReq{
-		UserID:   body.UserID,
-		Password: body.Password,
-	}
-	const verifyKey = "cohavora-verify-current-password"
-	const currentKey = "cohavora-current-password-bin"
-	inherited, _ := c.Value(constant.RpcCustomHeader).([]string)
-	keys := append(append([]string(nil), inherited...), verifyKey, currentKey)
-	ctx := context.WithValue(c, constant.RpcCustomHeader, keys)
-	ctx = context.WithValue(ctx, verifyKey, []string{"true"})
-	ctx = context.WithValue(ctx, currentKey, []string{body.CurrentPassword})
-	resp, err := u.Client.UpdateUserPassword(ctx, &req)
-	if err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	apiresp.GinSuccess(c, resp)
+	apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
 }
 
 func (u *UserApi) UserLogout(c *gin.Context) {
 	if u.SessionClient == nil {
-		a2r.Call(user.UserClient.UserLogout, u.Client, c)
+		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
 		return
 	}
 	var body struct {

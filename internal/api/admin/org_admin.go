@@ -100,103 +100,6 @@ func (a *ApiAdmin) currentFounder(c *gin.Context) (string, string) {
 	return "", ""
 }
 
-// ensureExistingOrgBackfill ensures pre-existing departments and org members created
-// before auto-numbering have immutable orgCode (O00001+), deptCode (D00001+),
-// employeeNo (E00001+), and active OrgEmployeeRecord entries.
-func (a *ApiAdmin) ensureExistingOrgBackfill(
-	c context.Context,
-	depts []*model.OrgDepartment,
-	members []*model.UserDepartmentMember,
-	users []*model.User,
-) (string, error) {
-	if a.contactDB == nil {
-		return "", nil
-	}
-	orgCode := ""
-	if len(depts) > 0 {
-		code, err := a.contactDB.EnsureOrgCode(c)
-		if err != nil {
-			return "", err
-		}
-		orgCode = code
-	}
-
-	validDepts := make(map[string]string, len(depts))
-	for _, d := range depts {
-		if strings.TrimSpace(d.DeptCode) == "" {
-			code, err := a.contactDB.AllocateDeptCode(c)
-			if err != nil {
-				return orgCode, err
-			}
-			d.DeptCode = code
-			_ = a.contactDB.UpsertDepartment(c, d)
-		}
-		validDepts[d.DeptID] = d.Name
-	}
-
-	userDeptNames := make(map[string][]string)
-	for _, m := range members {
-		if name, ok := validDepts[m.DeptID]; ok {
-			userDeptNames[m.UserID] = append(userDeptNames[m.UserID], name)
-		}
-	}
-	if len(userDeptNames) == 0 {
-		return orgCode, nil
-	}
-
-	existingRecs, err := a.contactDB.ListAllEmployeeRecords(c)
-	if err != nil {
-		return orgCode, err
-	}
-	hasActiveRec := make(map[string]bool, len(existingRecs))
-	for _, rec := range existingRecs {
-		if rec.Status == model.OrgEmployeeStatusActive {
-			hasActiveRec[rec.UserID] = true
-		}
-	}
-
-	now := time.Now().UnixMilli()
-	for _, u := range users {
-		if u.Status == model.UserStatusDisabled {
-			continue
-		}
-		dNames := userDeptNames[u.UserID]
-		if len(dNames) == 0 {
-			continue
-		}
-		if strings.TrimSpace(u.EmployeeNo) == "" {
-			empNo, err := a.contactDB.AllocateEmployeeNo(c)
-			if err != nil {
-				return orgCode, err
-			}
-			u.EmployeeNo = empNo
-			u.SearchTokens = model.BuildSearchTokens(u, dNames...)
-			if err := a.userStorageHandler.UpdateProfile(c, u.UserID, u.Account, map[string]any{
-				"employee_no":   empNo,
-				"search_tokens": u.SearchTokens,
-			}); err != nil {
-				return orgCode, err
-			}
-		}
-		if !hasActiveRec[u.UserID] && strings.TrimSpace(u.EmployeeNo) != "" {
-			_ = a.contactDB.CreateEmployeeRecord(c, &model.OrgEmployeeRecord{
-				OrgCode:    orgCode,
-				EmployeeNo: u.EmployeeNo,
-				UserID:     u.UserID,
-				Account:    u.Account,
-				Nickname:   u.Nickname,
-				JobTitle:   u.JobTitle,
-				DeptNames:  dNames,
-				Status:     model.OrgEmployeeStatusActive,
-				JoinedAt:   now,
-			})
-			hasActiveRec[u.UserID] = true
-		}
-	}
-
-	return orgCode, nil
-}
-
 func (a *ApiAdmin) listOrgUsers(ctx context.Context) ([]*model.User, error) {
 	const pageSize int64 = 1000
 	var users []*model.User
@@ -244,9 +147,12 @@ func (a *ApiAdmin) buildOrgSnapshotData(c *gin.Context) (gin.H, error) {
 		return nil, err
 	}
 
-	orgCode, err := a.ensureExistingOrgBackfill(c, depts, members, users)
-	if err != nil {
-		return nil, err
+	var orgCode string
+	if len(depts) > 0 {
+		orgCode, err = a.contactDB.GetOrgCode(c)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	deptList := make([]orgDeptPayload, 0, len(depts))

@@ -15,9 +15,6 @@ func TestHashAndCheckPassword_Bcrypt(t *testing.T) {
 	if hash == "" {
 		t.Fatalf("expected non-empty hash")
 	}
-	if IsLegacyHash(hash) {
-		t.Fatalf("expected bcrypt hash not to be marked legacy: %s", hash)
-	}
 	if !CheckPassword("s3cr3t-pass!", hash, "") {
 		t.Fatalf("expected correct password to verify")
 	}
@@ -29,17 +26,14 @@ func TestHashAndCheckPassword_Bcrypt(t *testing.T) {
 	}
 }
 
-func TestCheckPassword_LegacyMD5Compat(t *testing.T) {
+func TestCheckPassword_RejectsMD5(t *testing.T) {
 	raw := "legacy-pass"
 	salt := "AbCdEf1234567890"
 	sum := md5.Sum([]byte(raw + salt))
 	legacyHash := hex.EncodeToString(sum[:])
 
-	if !IsLegacyHash(legacyHash) {
-		t.Fatalf("expected md5 hash to be marked legacy")
-	}
-	if !CheckPassword(raw, legacyHash, salt) {
-		t.Fatalf("expected legacy md5 password to verify")
+	if CheckPassword(raw, legacyHash, salt) {
+		t.Fatalf("expected legacy md5 password to fail")
 	}
 	if CheckPassword("wrong", legacyHash, salt) {
 		t.Fatalf("expected wrong password to fail legacy check")

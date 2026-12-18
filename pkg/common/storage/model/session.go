@@ -17,12 +17,12 @@ const (
 	PlatformIOS       = "ios"
 	PlatformHarmonyOS = "harmonyos"
 	PlatformWeb       = "web"
-	PlatformLegacy    = "legacy"
+	PlatformUnknown   = "unknown"
 
 	PlatformGroupDesktop = "desktop"
 	PlatformGroupMobile  = "mobile"
 	PlatformGroupWeb     = "web"
-	PlatformGroupLegacy  = "legacy"
+	PlatformGroupUnknown = "unknown"
 
 	RevokeReasonDuplicatedLogin = "duplicated_login"
 	RevokeReasonLogout          = "logout"
@@ -41,6 +41,7 @@ type UserSession struct {
 	AppVersion           string    `bson:"app_version,omitempty"`
 	Platform             string    `bson:"platform"`
 	PlatformGroup        string    `bson:"platform_group"`
+	LegacySingleToken    bool      `bson:"legacy_single_token,omitempty"`
 	RefreshTokenHash     string    `bson:"refresh_token_hash,omitempty"`
 	PrevRefreshTokenHash string    `bson:"prev_refresh_token_hash,omitempty"`
 	PrevRotatedAtMs      int64     `bson:"prev_rotated_at_ms,omitempty"`
@@ -50,7 +51,6 @@ type UserSession struct {
 	UnackedRotations     int32     `bson:"unacked_rotations,omitempty"`
 	UserAuthEpoch        int64     `bson:"user_auth_epoch"`
 	AccessJTI            string    `bson:"access_jti,omitempty"`
-	LegacySingleToken    bool      `bson:"legacy_single_token,omitempty"`
 	Status               string    `bson:"status"`
 	RevokedReason        string    `bson:"revoked_reason,omitempty"`
 	RevokedAtMs          int64     `bson:"revoked_at_ms,omitempty"`
@@ -63,7 +63,7 @@ type UserSession struct {
 }
 
 // NormalizePlatformAndGroup maps client platform identifiers onto strict
-// mutual-exclusion platform groups (desktop/mobile/web/legacy).
+// mutual-exclusion platform groups (desktop/mobile/web/unknown).
 func NormalizePlatformAndGroup(raw string) (platform string, group string) {
 	p := strings.ToLower(strings.TrimSpace(raw))
 	switch p {
@@ -86,6 +86,19 @@ func NormalizePlatformAndGroup(raw string) (platform string, group string) {
 	case PlatformWeb, "browser":
 		return PlatformWeb, PlatformGroupWeb
 	default:
-		return PlatformLegacy, PlatformGroupLegacy
+		return PlatformUnknown, PlatformGroupUnknown
 	}
+}
+
+// IsRetiredLegacySession reports whether session metadata belongs to the retired
+// single-token auth scheme or lacks required modern device/platform bindings.
+func IsRetiredLegacySession(deviceID, platform, platformGroup string, legacySingleToken bool) bool {
+	if legacySingleToken {
+		return true
+	}
+	trimmedDeviceID := strings.TrimSpace(deviceID)
+	return trimmedDeviceID == "" ||
+		strings.HasPrefix(trimmedDeviceID, "legacy_") ||
+		strings.EqualFold(strings.TrimSpace(platform), "legacy") ||
+		strings.EqualFold(strings.TrimSpace(platformGroup), "legacy")
 }

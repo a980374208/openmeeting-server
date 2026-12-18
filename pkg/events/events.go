@@ -189,7 +189,7 @@ func (h *Hub) PublishEphemeralEvent(ctx context.Context, userID, eventType strin
 		TimestampMs: time.Now().UnixMilli(),
 		Payload:     rawPayload,
 	}
-	rawEnv, err := json.Marshal(env)
+	rawEnv, err := marshalEvent(env)
 	if err != nil {
 		return err
 	}
@@ -202,19 +202,15 @@ func (h *Hub) PublishEphemeralEvent(ctx context.Context, userID, eventType strin
 
 type SessionKickedPayload struct {
 	Reason           string   `json:"reason"`
-	KeepToken        string   `json:"keepToken,omitempty"`
 	KeepSessionID    string   `json:"keepSessionID,omitempty"`
 	TargetSessionIDs []string `json:"targetSessionIDs,omitempty"`
 }
 
-func (h *Hub) PublishSessionKicked(ctx context.Context, userID, reason, keepToken string) error {
-	return h.PublishEphemeralEvent(ctx, userID, TypeSessionKicked, SessionKickedPayload{
-		Reason:    reason,
-		KeepToken: keepToken,
-	})
-}
-
 func (h *Hub) PublishSessionKickedTargets(ctx context.Context, userID, reason, keepSessionID string, targetSessionIDs []string) error {
+	// A non-nil empty list must not become an omitted target (broadcast).
+	if targetSessionIDs != nil && len(targetSessionIDs) == 0 {
+		return invalidSession
+	}
 	return h.PublishEphemeralEvent(ctx, userID, TypeSessionKicked, SessionKickedPayload{
 		Reason:           reason,
 		KeepSessionID:    keepSessionID,

@@ -45,7 +45,7 @@ type SessionDTO struct {
 type LoginWithSessionReq struct {
 	Account    string `json:"account"`
 	Password   string `json:"password"`
-	DeviceID   string `json:"deviceID,omitempty"`
+	DeviceID   string `json:"deviceID"`
 	Platform   string `json:"platform,omitempty"`
 	DeviceName string `json:"deviceName,omitempty"`
 	AppVersion string `json:"appVersion,omitempty"`
@@ -54,9 +54,8 @@ type LoginWithSessionReq struct {
 
 type LoginWithSessionResp struct {
 	UserID                  string       `json:"userID"`
-	Token                   string       `json:"token"`
 	AccessToken             string       `json:"accessToken"`
-	RefreshToken            string       `json:"refreshToken,omitempty"`
+	RefreshToken            string       `json:"refreshToken"`
 	SessionID               string       `json:"sessionID"`
 	Nickname                string       `json:"nickname"`
 	TokenVersion            int64        `json:"tokenVersion"`
@@ -74,7 +73,6 @@ type RefreshTokenReq struct {
 }
 
 type RefreshTokenResp struct {
-	Token                   string `json:"token"`
 	AccessToken             string `json:"accessToken"`
 	RefreshToken            string `json:"refreshToken"`
 	SessionID               string `json:"sessionID"`

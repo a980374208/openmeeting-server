@@ -2,6 +2,7 @@ package user
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -13,24 +14,23 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
+	"github.com/openimsdk/openmeeting-server/pkg/events"
 	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
-	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/errs"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 type memSessionUserStore struct {
-	mu     sync.Mutex
-	byID   map[string]*model.User
-	byAcc  map[string]*model.User
-	tokens map[string]string
-	seq    int64
+	mu    sync.Mutex
+	byID  map[string]*model.User
+	byAcc map[string]*model.User
+	seq   int64
 }
 
 func newMemSessionUserStore() *memSessionUserStore {
 	return &memSessionUserStore{
-		byID:   make(map[string]*model.User),
-		byAcc:  make(map[string]*model.User),
-		tokens: make(map[string]string),
+		byID:  make(map[string]*model.User),
+		byAcc: make(map[string]*model.User),
 	}
 }
 
@@ -67,26 +67,6 @@ func (m *memSessionUserStore) GetByAccount(_ context.Context, account string) (*
 	}
 	cp := *u
 	return &cp, nil
-}
-func (m *memSessionUserStore) StoreToken(_ context.Context, userID, userToken string) error {
-	return m.StoreTokenWithTTL(context.Background(), userID, userToken, time.Hour)
-}
-func (m *memSessionUserStore) StoreTokenWithTTL(_ context.Context, userID, userToken string, _ time.Duration) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.tokens[userID] = userToken
-	return nil
-}
-func (m *memSessionUserStore) GetToken(_ context.Context, userID string) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.tokens[userID], nil
-}
-func (m *memSessionUserStore) ClearUserToken(_ context.Context, userID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.tokens, userID)
-	return nil
 }
 func (m *memSessionUserStore) GenerateUserID(_ context.Context) (string, error) {
 	m.mu.Lock()
@@ -531,7 +511,7 @@ func TestUpdateUserPassword3AAndAccountDisabledRevocation(t *testing.T) {
 	}
 
 	// Option 3A: UpdateUserPassword revokes ALL sessions (including initiator) and bumps auth_epoch.
-	if _, err := srv.UpdateUserPassword(userCtxWithOp("10000"), &pbuser.UpdateUserPasswordReq{
+	if _, err := srv.ChangePassword(userCtxWithOp("10000"), &sessionrpc.ChangePasswordReq{CurrentPassword: "123456",
 		UserID:   "10000",
 		Password: "newpass1",
 	}); err != nil {
@@ -654,11 +634,11 @@ func TestConcurrentRefreshSharesCurrentPairAndHonorsCancellation(t *testing.T) {
 	}
 }
 
-func TestSameGroupCrossOSMutualExclusionAndLegacyFiltering(t *testing.T) {
+func TestSameGroupCrossOSMutualExclusionAndDeviceRequired(t *testing.T) {
 	ctx := context.Background()
 	srv, _, sessStore := newTestSessionServer()
 
-	// Desktop family: Windows -> kicked by macOS -> kicked by Linux -> kicked by legacy client explicitly tagged desktop.
+	// Desktop family: Windows -> kicked by macOS -> kicked by Linux -> unaffected by login without device ID.
 	winLogin, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
 		Account: "10000", Password: "123456", DeviceID: "dev_win", DeviceName: "WinBox", Platform: "windows",
 	})
@@ -713,36 +693,14 @@ func TestSameGroupCrossOSMutualExclusionAndLegacyFiltering(t *testing.T) {
 		t.Fatalf("expected linux desktop session to coexist with harmonyos mobile, got %v", err)
 	}
 
-	// Explicit platform without deviceID still enforces desktop mutual exclusion.
-	winNoDev, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
-		Account: "10000", Password: "123456", DeviceName: "LegacyWin", Platform: "windows",
-	})
-	if err != nil {
-		t.Fatalf("windows login without deviceID failed: %v", err)
+	if _, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{Account: "10000", Password: "123456", Platform: "windows", DeviceID: " "}); err == nil {
+		t.Fatal("missing device accepted")
 	}
-	if _, err := srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: linuxLogin.AccessToken}); err == nil {
-		t.Fatalf("expected linux session kicked by windows login without deviceID")
+	if _, err := srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: linuxLogin.AccessToken}); err != nil {
+		t.Fatal("invalid login displaced desktop")
 	}
-	// That legacy_single_token windows login is offline relative to ohosLogin, so listing as ohos filters it out,
-	// while ohos itself sees only 1 device (itself, online=true).
-	listedOhos, err := srv.ListUserSessions(ctx, &sessionrpc.ListUserSessionsReq{
-		UserID: "10000", CurrentSessionID: ohosLogin.SessionID,
-	})
-	if err != nil {
-		t.Fatalf("ListUserSessions failed: %v", err)
-	}
-	if len(listedOhos.Sessions) != 1 || listedOhos.Sessions[0].SessionID != ohosLogin.SessionID || !listedOhos.Sessions[0].Online || !listedOhos.Sessions[0].IsCurrent {
-		t.Fatalf("expected only current harmonyos session when legacy desktop token is offline, got %+v", listedOhos.Sessions)
-	}
-	_ = winNoDev
-
-	// Now replace with a regular windows device + an offline true legacy token; listing from windows sees both desktop & harmonyos,
-	// with current marked online=true and offline legacy hidden.
-	_, err = srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
-		Account: "10000", Password: "123456", Platform: "", // legacy group
-	})
-	if err != nil {
-		t.Fatalf("legacy login failed: %v", err)
+	if p, g := model.NormalizePlatformAndGroup("future"); p != model.PlatformUnknown || g != model.PlatformGroupUnknown {
+		t.Fatal("unknown platform shares quota")
 	}
 	winNamed, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
 		Account: "10000", Password: "123456", DeviceID: "dev_win_named", DeviceName: "DesktopMain", Platform: "windows",
@@ -757,7 +715,7 @@ func TestSameGroupCrossOSMutualExclusionAndLegacyFiltering(t *testing.T) {
 		t.Fatalf("ListUserSessions failed: %v", err)
 	}
 	if len(listedWin.Sessions) != 2 {
-		t.Fatalf("expected 2 non-legacy sessions (winNamed + ohos), got %+v", listedWin.Sessions)
+		t.Fatalf("expected 2 sessions (winNamed + ohos), got %+v", listedWin.Sessions)
 	}
 	if listedWin.Sessions[0].SessionID != winNamed.SessionID || !listedWin.Sessions[0].IsCurrent || !listedWin.Sessions[0].Online {
 		t.Fatalf("expected current windows session first & online, got %+v", listedWin.Sessions[0])
@@ -766,7 +724,7 @@ func TestSameGroupCrossOSMutualExclusionAndLegacyFiltering(t *testing.T) {
 		t.Fatalf("expected remote harmonyos session offline without WS conn, got %+v", listedWin.Sessions[1])
 	}
 
-	// Verify sessionsToDTOsWithOnline marks live WS legacy sessions visible & sorts IsCurrent -> Online -> LastActiveAtMs.
+	// Verify sessionsToDTOsWithOnline marks live WS sessions visible & sorts IsCurrent -> Online -> LastActiveAtMs.
 	sessStore.mu.Lock()
 	var activeList []*model.UserSession
 	for _, s := range sessStore.sessions {
@@ -778,5 +736,245 @@ func TestSameGroupCrossOSMutualExclusionAndLegacyFiltering(t *testing.T) {
 	dtos := sessionsToDTOsWithOnline(activeList, winNamed.SessionID, map[string]struct{}{ohosLogin.SessionID: {}}, "")
 	if len(dtos) != 2 || !dtos[0].IsCurrent || !dtos[1].Online || dtos[1].SessionID != ohosLogin.SessionID {
 		t.Fatalf("unexpected online DTO mapping: %+v", dtos)
+	}
+}
+
+type publishedSessionEvent struct {
+	channel string
+	raw     string
+}
+
+type stubSessionEventRedis struct {
+	goredis.UniversalClient
+	mu        sync.Mutex
+	published []publishedSessionEvent
+}
+
+func (s *stubSessionEventRedis) HGetAll(_ context.Context, _ string) *goredis.MapStringStringCmd {
+	return goredis.NewMapStringStringResult(map[string]string{}, nil)
+}
+
+func (s *stubSessionEventRedis) Publish(_ context.Context, channel string, message any) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var raw string
+	switch v := message.(type) {
+	case []byte:
+		raw = string(v)
+	case string:
+		raw = v
+	}
+	s.published = append(s.published, publishedSessionEvent{channel: channel, raw: raw})
+	return goredis.NewIntResult(1, nil)
+}
+
+func (s *stubSessionEventRedis) drainKickedEvents(t *testing.T, wantUserID string) []events.SessionKickedPayload {
+	t.Helper()
+	s.mu.Lock()
+	eventsCopy := append([]publishedSessionEvent(nil), s.published...)
+	s.published = nil
+	s.mu.Unlock()
+	var out []events.SessionKickedPayload
+	for _, ev := range eventsCopy {
+		uid, rawEnv, ok := events.ParseShardedUserEvent([]byte(ev.raw))
+		if !ok || uid != wantUserID {
+			continue
+		}
+		var env events.Envelope
+		if err := json.Unmarshal(rawEnv, &env); err != nil {
+			t.Fatalf("unmarshal envelope failed: %v", err)
+		}
+		if env.Type != events.TypeSessionKicked {
+			continue
+		}
+		kicked, err := events.DecodeSessionEvent(rawEnv)
+		if err != nil {
+			t.Fatalf("DecodeSessionEvent rejected emitted kick event (%s): %v", string(rawEnv), err)
+		}
+		out = append(out, kicked)
+	}
+	return out
+}
+
+func TestRevokeSessionSelfAndCrossDeviceBroadcast(t *testing.T) {
+	ctx := context.Background()
+	srv, _, _ := newTestSessionServer()
+	rdb := &stubSessionEventRedis{}
+	srv.eventHub = events.NewHub(rdb)
+
+	winLogin, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
+		Account: "10000", Password: "123456", DeviceID: "dev_win", DeviceName: "Win", Platform: "windows",
+	})
+	if err != nil {
+		t.Fatalf("win login failed: %v", err)
+	}
+	andLogin, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
+		Account: "10000", Password: "123456", DeviceID: "dev_and", DeviceName: "Android", Platform: "android",
+	})
+	if err != nil {
+		t.Fatalf("android login failed: %v", err)
+	}
+	_ = rdb.drainKickedEvents(t, "10000")
+
+	// 1. Self-revoke (TargetSessionID == CurrentSessionID) must still emit valid session.kicked event.
+	respSelf, err := srv.RevokeSession(userCtxWithOp("10000"), &sessionrpc.RevokeSessionReq{
+		UserID:           "10000",
+		TargetSessionID:  winLogin.SessionID,
+		CurrentSessionID: winLogin.SessionID,
+	})
+	if err != nil || !respSelf.Revoked {
+		t.Fatalf("self RevokeSession failed: resp=%+v err=%v", respSelf, err)
+	}
+	kickedSelf := rdb.drainKickedEvents(t, "10000")
+	if len(kickedSelf) != 1 || kickedSelf[0].KeepSessionID != "" ||
+		len(kickedSelf[0].TargetSessionIDs) != 1 || kickedSelf[0].TargetSessionIDs[0] != winLogin.SessionID {
+		t.Fatalf("expected valid self-revoke kick event targeting %s with empty keepSessionID, got %+v", winLogin.SessionID, kickedSelf)
+	}
+	_, err = srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: winLogin.AccessToken})
+	assertSessionCode(t, err, servererrs.SessionRevokedError)
+	if _, err := srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: andLogin.AccessToken}); err != nil {
+		t.Fatalf("android session should remain valid after self-revoke of windows session: %v", err)
+	}
+
+	// 2. Cross-device revoke from a new desktop session targeting Android must also emit valid session.kicked event.
+	macLogin, err := srv.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
+		Account: "10000", Password: "123456", DeviceID: "dev_mac", DeviceName: "Mac", Platform: "macos",
+	})
+	if err != nil {
+		t.Fatalf("mac login failed: %v", err)
+	}
+	_ = rdb.drainKickedEvents(t, "10000")
+
+	respCross, err := srv.RevokeSession(userCtxWithOp("10000"), &sessionrpc.RevokeSessionReq{
+		UserID:           "10000",
+		TargetSessionID:  andLogin.SessionID,
+		CurrentSessionID: macLogin.SessionID,
+	})
+	if err != nil || !respCross.Revoked {
+		t.Fatalf("cross-device RevokeSession failed: resp=%+v err=%v", respCross, err)
+	}
+	kickedCross := rdb.drainKickedEvents(t, "10000")
+	if len(kickedCross) != 1 || kickedCross[0].KeepSessionID != "" ||
+		len(kickedCross[0].TargetSessionIDs) != 1 || kickedCross[0].TargetSessionIDs[0] != andLogin.SessionID {
+		t.Fatalf("expected valid cross-device kick event targeting %s, got %+v", andLogin.SessionID, kickedCross)
+	}
+	_, err = srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: andLogin.AccessToken})
+	assertSessionCode(t, err, servererrs.SessionRevokedError)
+	if _, err := srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: macLogin.AccessToken}); err != nil {
+		t.Fatalf("mac session should remain valid after revoking android session: %v", err)
+	}
+}
+
+func TestRPCRejectsRetiredLegacySessionsAndExpiryBoundaries(t *testing.T) {
+	ctx := context.Background()
+	srv, _, store := newTestSessionServer()
+
+	nowMs := time.Now().UnixMilli()
+	futureExpMs := nowMs + int64(time.Hour/time.Millisecond)
+
+	legacyCases := []struct {
+		name              string
+		sessionID         string
+		deviceID          string
+		platform          string
+		platformGroup     string
+		legacySingleToken bool
+	}{
+		{name: "empty_device_id", sessionID: "sess_leg_empty", deviceID: " ", platform: "windows", platformGroup: "desktop"},
+		{name: "legacy_device_prefix", sessionID: "sess_leg_dev", deviceID: "legacy_win_01", platform: "windows", platformGroup: "desktop"},
+		{name: "legacy_platform", sessionID: "sess_leg_plat", deviceID: "dev_01", platform: "Legacy", platformGroup: "desktop"},
+		{name: "legacy_platform_group", sessionID: "sess_leg_pg", deviceID: "dev_02", platform: "windows", platformGroup: "LEGACY"},
+		{name: "legacy_single_token_flag", sessionID: "sess_leg_flag", deviceID: "dev_03", platform: "windows", platformGroup: "desktop", legacySingleToken: true},
+	}
+
+	for _, tc := range legacyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawRT := "rt_" + tc.sessionID
+			sess := &model.UserSession{
+				SessionID:         tc.sessionID,
+				UserID:            "10000",
+				DeviceID:          tc.deviceID,
+				Platform:          tc.platform,
+				PlatformGroup:     tc.platformGroup,
+				LegacySingleToken: tc.legacySingleToken,
+				RefreshTokenHash:  token.HashRefreshToken(rawRT),
+				TokenVersion:      1,
+				CurrentVerAcked:   true,
+				UserAuthEpoch:     0,
+				Status:            model.SessionStatusActive,
+				ExpiresAtMs:       futureExpMs,
+				ExpireAt:          time.UnixMilli(futureExpMs),
+			}
+			if err := store.Create(ctx, sess, time.Hour); err != nil {
+				t.Fatalf("create session failed: %v", err)
+			}
+			at, _, _, err := srv.tokenVerify.CreateAccessTokenWithJTI(token.AccessClaims{
+				UserID:        "10000",
+				SessionID:     tc.sessionID,
+				DeviceID:      tc.deviceID,
+				Platform:      tc.platform,
+				PlatformGroup: tc.platformGroup,
+				TokenVersion:  1,
+				AuthEpoch:     0,
+				TokenType:     "access",
+			}, time.Hour)
+			if err != nil {
+				t.Fatalf("CreateAccessTokenWithJTI failed: %v", err)
+			}
+			_, err = srv.ValidateAccessToken(ctx, &sessionrpc.ValidateAccessTokenReq{Token: at})
+			assertSessionCode(t, err, servererrs.SessionRevokedError)
+
+			if strings.TrimSpace(tc.deviceID) != "" {
+				_, err = srv.RefreshToken(ctx, &sessionrpc.RefreshTokenReq{
+					RefreshToken: rawRT,
+					DeviceID:     strings.TrimSpace(tc.deviceID),
+					Platform:     tc.platform,
+				})
+				assertSessionCode(t, err, servererrs.SessionRevokedError)
+			}
+		})
+	}
+
+	// Expiry boundaries: ExpiresAtMs == 0 and ExpiresAtMs == nowMs must be rejected; ExpiresAtMs > nowMs succeeds.
+	expBoundarySess := &model.UserSession{
+		SessionID:       "sess_exp_boundary",
+		UserID:          "10000",
+		DeviceID:        "dev_modern",
+		Platform:        "windows",
+		PlatformGroup:   "desktop",
+		TokenVersion:    1,
+		CurrentVerAcked: true,
+		UserAuthEpoch:   0,
+		Status:          model.SessionStatusActive,
+		ExpiresAtMs:     0,
+	}
+	if err := store.Create(ctx, expBoundarySess, time.Hour); err != nil {
+		t.Fatalf("create boundary session failed: %v", err)
+	}
+	expAT, _, _, err := srv.tokenVerify.CreateAccessTokenWithJTI(token.AccessClaims{
+		UserID:        "10000",
+		SessionID:     expBoundarySess.SessionID,
+		DeviceID:      "dev_modern",
+		Platform:      "windows",
+		PlatformGroup: "desktop",
+		TokenVersion:  1,
+		AuthEpoch:     0,
+		TokenType:     "access",
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateAccessTokenWithJTI failed: %v", err)
+	}
+
+	_, err = srv.validateAccessTokenAt(ctx, &sessionrpc.ValidateAccessTokenReq{Token: expAT}, nowMs)
+	assertSessionCode(t, err, servererrs.RefreshTokenExpiredError)
+
+	store.mu.Lock()
+	store.sessions[expBoundarySess.SessionID].ExpiresAtMs = nowMs
+	store.mu.Unlock()
+	_, err = srv.validateAccessTokenAt(ctx, &sessionrpc.ValidateAccessTokenReq{Token: expAT}, nowMs)
+	assertSessionCode(t, err, servererrs.RefreshTokenExpiredError)
+
+	if _, err := srv.validateAccessTokenAt(ctx, &sessionrpc.ValidateAccessTokenReq{Token: expAT}, nowMs-1); err != nil {
+		t.Fatalf("expected session valid 1ms before expiry, got %v", err)
 	}
 }

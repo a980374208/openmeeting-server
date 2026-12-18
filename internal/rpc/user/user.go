@@ -22,7 +22,6 @@ import (
 
 	"github.com/openimsdk/openmeeting-server/pkg/common"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
-	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/convert"
 	"github.com/openimsdk/openmeeting-server/pkg/common/prommetrics"
 	"github.com/openimsdk/openmeeting-server/pkg/common/securetools"
@@ -45,10 +44,10 @@ import (
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/utils/datautil"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 )
 
 type userServer struct {
+	pbuser.UnimplementedUserServer
 	userStorageHandler controller.User
 	sessionStore       controller.Session
 	contactDB          database.Contact
@@ -167,31 +166,6 @@ func (s *userServer) UserRegister(ctx context.Context, req *pbuser.UserRegisterR
 	return resp, nil
 }
 
-func (s *userServer) UserLogin(ctx context.Context, req *pbuser.UserLoginReq) (*pbuser.UserLoginResp, error) {
-	loginResp, err := s.LoginWithSession(ctx, &sessionrpc.LoginWithSessionReq{
-		Account:  req.Account,
-		Password: req.Password,
-	})
-	if err != nil {
-		return &pbuser.UserLoginResp{}, err
-	}
-	return &pbuser.UserLoginResp{
-		UserID:   loginResp.UserID,
-		Token:    loginResp.Token,
-		Nickname: loginResp.Nickname,
-	}, nil
-}
-
-func (s *userServer) GetUserToken(ctx context.Context, req *pbuser.GetUserTokenReq) (*pbuser.GetUserTokenResp, error) {
-	resp := &pbuser.GetUserTokenResp{}
-	userToken, err := s.userStorageHandler.GetToken(ctx, req.UserID)
-	if err != nil {
-		return resp, servererrs.ErrUserTokenNotFoundErr.WrapMsg("get user token failed")
-	}
-	resp.Token = userToken
-	return resp, nil
-}
-
 func (s *userServer) GetUserInfo(ctx context.Context, req *pbuser.GetUserInfoReq) (*pbuser.GetUserInfoResp, error) {
 	resp := &pbuser.GetUserInfoResp{}
 	userInfo, err := s.userStorageHandler.FindWithError(ctx, []string{req.UserID})
@@ -223,34 +197,14 @@ func resolveAuthenticatedUser(ctx context.Context, requested string) (string, er
 	return targetUserID, nil
 }
 
-func (s *userServer) UpdateUserPassword(ctx context.Context, req *pbuser.UpdateUserPasswordReq) (*pbuser.UpdateUserPasswordResp, error) {
-	resp := &pbuser.UpdateUserPasswordResp{}
-	if req == nil {
-		return resp, errs.ErrArgs.WrapMsg("request is nil")
-	}
-	md, _ := metadata.FromIncomingContext(ctx)
-	verifyValues := md.Get("cohavora-verify-current-password")
-	currValues := md.Get("cohavora-current-password-bin")
-	if len(currValues) == 0 {
-		currValues = md.Get("cohavora-current-password")
-	}
-	mustVerifyCurrent := len(verifyValues) > 0 && verifyValues[0] == "true"
-	hasCurrent := len(currValues) > 0
-	var currentPassword string
-	if hasCurrent {
-		currentPassword = currValues[0]
-	}
-	return resp, s.changePassword(ctx, req.UserID, req.Password, currentPassword, mustVerifyCurrent || hasCurrent)
-}
-
 func (s *userServer) ChangePassword(ctx context.Context, req *sessionrpc.ChangePasswordReq) (*sessionrpc.ChangePasswordResp, error) {
 	if req == nil {
 		return nil, errs.ErrArgs.WrapMsg("request is nil")
 	}
-	return &sessionrpc.ChangePasswordResp{}, s.changePassword(ctx, req.UserID, req.Password, req.CurrentPassword, true)
+	return &sessionrpc.ChangePasswordResp{}, s.changePassword(ctx, req.UserID, req.Password, req.CurrentPassword)
 }
 
-func (s *userServer) changePassword(ctx context.Context, userID, password, currentPassword string, verifyCurrent bool) error {
+func (s *userServer) changePassword(ctx context.Context, userID, password, currentPassword string) error {
 	targetUserID, err := resolveAuthenticatedUser(ctx, userID)
 	if err != nil {
 		return err
@@ -262,20 +216,18 @@ func (s *userServer) changePassword(ctx context.Context, userID, password, curre
 	if len(trimmedNew) < 6 || len(password) > 72 {
 		return errs.ErrArgs.WrapMsg("password must contain 6-72 bytes")
 	}
-	if verifyCurrent && currentPassword == "" {
+	if currentPassword == "" {
 		return errs.ErrArgs.WrapMsg("currentPassword is required")
 	}
 	users, err := s.userStorageHandler.FindWithError(ctx, []string{targetUserID})
 	if err != nil || len(users) == 0 || users[0] == nil {
 		return servererrs.ErrUserAccountNotFoundErr.WrapMsg("not found user")
 	}
-	if verifyCurrent {
-		if !securetools.CheckPassword(currentPassword, users[0].Password, users[0].SaltValue) {
-			return servererrs.ErrUserPasswordError.WrapMsg("wrong password")
-		}
-		if password == currentPassword {
-			return errs.ErrArgs.WrapMsg("new password must differ from current password")
-		}
+	if !securetools.CheckPassword(currentPassword, users[0].Password, users[0].SaltValue) {
+		return servererrs.ErrUserPasswordError.WrapMsg("wrong password")
+	}
+	if password == currentPassword {
+		return errs.ErrArgs.WrapMsg("new password must differ from current password")
 	}
 	newHash, err := securetools.HashPassword(password)
 	if err != nil {
@@ -290,26 +242,6 @@ func (s *userServer) changePassword(ctx context.Context, userID, password, curre
 	// Policy 3A: revoke all sessions across every device (including the caller) on password change.
 	s.revokeAllUserSessionsAndNotify(ctx, targetUserID, users[0].Account, model.RevokeReasonPasswordChanged, true)
 	return nil
-}
-
-func (s *userServer) ClearUserToken(ctx context.Context, req *pbuser.ClearUserTokenReq) (*pbuser.ClearUserTokenResp, error) {
-	resp := &pbuser.ClearUserTokenResp{}
-
-	if err := s.userStorageHandler.StoreToken(ctx, req.UserID, constant.KickOffMeetingMsg); err != nil {
-		return resp, errs.WrapMsg(err, "clear user token failed", "user", req.UserID)
-	}
-
-	return resp, nil
-}
-
-func (s *userServer) UserLogout(ctx context.Context, req *pbuser.LogoutReq) (*pbuser.LogoutResp, error) {
-	if _, err := s.LogoutSession(ctx, &sessionrpc.LogoutSessionReq{
-		UserID:    req.UserID,
-		SessionID: extractMetadataValue(ctx, MetaSessionID),
-	}); err != nil {
-		return &pbuser.LogoutResp{}, err
-	}
-	return &pbuser.LogoutResp{}, nil
 }
 
 func (s *userServer) ParseToken(ctx context.Context, req *pbuser.ParseTokenReq) (*pbuser.ParseTokenResp, error) {

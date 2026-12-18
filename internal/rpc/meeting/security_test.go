@@ -3,6 +3,7 @@ package meeting
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/openimsdk/protocol/wrapperspb"
 	"github.com/openimsdk/tools/errs"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 )
 
 type secMeetingStorage struct {
@@ -110,6 +112,7 @@ type secMeetingRtc struct {
 	updatedMetas   []*pbmeeting.MeetingMetadata
 	participants   []*lklivekit.ParticipantInfo
 	muteErrByKey   map[string]error // "<userID>:<mimeType>" -> err
+	toggleCalls    []string         // "<userID>:<mimeType>:<mute>"
 	sentSystemMsgs []*pbmeeting.NotifyMeetingData
 }
 
@@ -159,7 +162,8 @@ func (r *secMeetingRtc) GetParticipantUserIDs(_ context.Context, _ string) ([]st
 	}
 	return out, nil
 }
-func (r *secMeetingRtc) ToggleMimeStream(_ context.Context, _, userID, mimeType string, _ bool) error {
+func (r *secMeetingRtc) ToggleMimeStream(_ context.Context, _, userID, mimeType string, mute bool) error {
+	r.toggleCalls = append(r.toggleCalls, fmt.Sprintf("%s:%s:%t", userID, mimeType, mute))
 	if r.muteErrByKey != nil {
 		if err, ok := r.muteErrByKey[userID+":"+mimeType]; ok {
 			return err
@@ -200,6 +204,64 @@ func assertMeetingErrCode(t *testing.T, err error, want int) {
 	ce, ok := errs.Unwrap(err).(errs.CodeError)
 	if !ok || ce.Code() != want {
 		t.Fatalf("got err=%v (code=%v), want code %d", err, ce, want)
+	}
+}
+
+func TestDuplicateLoginNotificationCarriesExplicitZero(t *testing.T) {
+	rtc := &secMeetingRtc{}
+	srv := newSecServer(&secMeetingStorage{}, rtc)
+	if err := srv.notifyKickOffMeetingInfo2Client(ctxWithOpUser("host_1"), "room", "guest_1", "test", pbmeeting.KickOffReason_DuplicatedLogin); err != nil {
+		t.Fatal(err)
+	}
+	if len(rtc.sentSystemMsgs) != 1 {
+		t.Fatalf("expected one notification, got %d", len(rtc.sentSystemMsgs))
+	}
+	wire, err := proto.Marshal(rtc.sentSystemMsgs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded pbmeeting.NotifyMeetingData
+	if err := proto.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	kick := decoded.GetKickOffMeetingData()
+	if kick == nil || kick.ReasonCode == nil || *kick.ReasonCode != pbmeeting.KickOffReason_DuplicatedLogin {
+		t.Fatal("duplicate login omitted its explicit reason")
+	}
+}
+
+func TestEndMeetingRequiresExplicitKnownAction(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		action                *pbmeeting.MeetingEndType
+		wantClose, wantDelete bool
+	}{
+		{"missing", nil, false, false},
+		{"future", pbmeeting.MeetingEndType(99).Enum(), false, false},
+		{"cancel", pbmeeting.MeetingEndType_CancelType.Enum(), true, true},
+		{"end", pbmeeting.MeetingEndType_EndType.Enum(), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &secMeetingStorage{meetings: map[string]*model.MeetingInfo{
+				"room": {MeetingID: "room", CreatorUserID: "host_1", Status: constant.Scheduled},
+			}}
+			rtc := &keepaliveFakeRtc{}
+			srv := newSecServer(store, &rtc.secMeetingRtc)
+			srv.meetingRtc = rtc
+			_, err := srv.EndMeeting(ctxWithOpUser("host_1"), &pbmeeting.EndMeetingReq{
+				MeetingID: "room", UserID: "host_1", EndType: tc.action,
+			})
+			if (err == nil) != tc.wantClose || (len(rtc.closedRooms) == 1) != tc.wantClose ||
+				(store.meetings["room"] == nil) != tc.wantDelete {
+				t.Fatalf("unexpected effect: err=%v, closes=%d, deleted=%v", err, len(rtc.closedRooms), store.meetings["room"] == nil)
+			}
+			if !tc.wantClose && (len(rtc.closedRooms) != 0 || store.meetings["room"].Status != constant.Scheduled) {
+				t.Fatal("unsupported action changed meeting")
+			}
+			if tc.name == "end" && store.meetings["room"].Status != constant.Completed {
+				t.Fatal("explicit end did not complete meeting")
+			}
+		})
 	}
 }
 
@@ -592,4 +654,158 @@ func TestCatalogSkipsOnlyRoomWithoutOwner(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Info.SystemGenerated.MeetingID != "healthy" {
 		t.Fatal("unrelated room blocked catalog", err)
 	}
+}
+
+func TestUpdateMeetingSettingsForwardCompatibility(t *testing.T) {
+	const id = "future"
+	info := &model.MeetingInfo{MeetingID: id, CreatorUserID: "host_1", Status: constant.Scheduled,
+		Setting: `{"lockMeeting":true,"videoMirroring":true,"future":{"nested":[9007199254740993,null]},"extra":false}`}
+	store := &secMeetingStorage{meetings: map[string]*model.MeetingInfo{id: info}}
+	srv := newSecServer(store, &secMeetingRtc{})
+	ctx := ctxWithOpUser("host_1")
+	req := &pbmeeting.UpdateMeetingRequest{MeetingID: id, UpdatingUserID: "host_1", LockMeeting: wrapperspb.Bool(false)}
+	if _, err := srv.UpdateMeeting(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	stored := store.meetings[id]
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stored.Setting), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["future"]) != `{"nested":[9007199254740993,null]}` || string(fields["extra"]) != "false" || string(fields["lockMeeting"]) != "false" {
+		t.Fatal("lost unknown fields or false patch")
+	}
+	detail, err := srv.getMeetingDetailSetting(ctx, stored)
+	if err != nil || detail.Setting.LockMeeting || !detail.Setting.VideoMirroring {
+		t.Fatalf("invalid settings after read: %v", err)
+	}
+	batch, err := srv.getMeetingDetailSettingBatch(ctx, stored, map[string]*pbuser.UserInfo{"host_1": {UserID: "host_1"}})
+	if err != nil || batch.Setting.LockMeeting || !batch.Setting.VideoMirroring {
+		t.Fatalf("invalid batch read: %v", err)
+	}
+	req.Title = wrapperspb.String("must not commit")
+	for _, bad := range []string{`{"lockMeeting":"wrong"}`, "null", "{", "[]", `{"lockMeeting":true}{}`} {
+		stored.Setting = bad
+		if _, err := srv.UpdateMeeting(ctx, req); err == nil || store.meetings[id].Title != "" || store.meetings[id].Setting != bad {
+			t.Fatal("invalid settings caused partial update")
+		}
+	}
+}
+
+func TestSecurity_SetPersonalMeetingSettings_PerTrackAndNilDetail(t *testing.T) {
+	ctx := ctxWithOpUser("host_1")
+
+	t.Run("mute_microphone_only_keeps_camera_untouched", func(t *testing.T) {
+		store := &secMeetingStorage{meetings: map[string]*model.MeetingInfo{
+			"m_track": {MeetingID: "m_track", CreatorUserID: "host_1", Status: constant.InProgress},
+		}}
+		rtcFake := &secMeetingRtc{
+			roomExists: true,
+			roomMeta: &pbmeeting.MeetingMetadata{
+				Detail: &pbmeeting.MeetingInfoSetting{
+					Info: &pbmeeting.MeetingInfo{
+						SystemGenerated:       &pbmeeting.SystemGeneratedMeetingInfo{MeetingID: "m_track", CreatorUserID: "host_1"},
+						CreatorDefinedMeeting: &pbmeeting.CreatorDefinedMeetingInfo{HostUserID: "host_1"},
+					},
+					Setting: &pbmeeting.MeetingSetting{
+						CanParticipantsEnableCamera:     true,
+						CanParticipantsUnmuteMicrophone: true,
+					},
+				},
+			},
+		}
+		srv := newSecServer(store, rtcFake)
+		if _, err := srv.SetPersonalMeetingSettings(ctx, &pbmeeting.SetPersonalMeetingSettingsReq{
+			MeetingID:         "m_track",
+			UserID:            "guest_1",
+			MicrophoneOnEntry: wrapperspb.Bool(false),
+		}); err != nil {
+			t.Fatalf("SetPersonalMeetingSettings failed: %v", err)
+		}
+		if !slices.Equal(rtcFake.toggleCalls, []string{"guest_1:audio:true"}) {
+			t.Fatalf("expected only audio mute toggle, got %v", rtcFake.toggleCalls)
+		}
+		if len(rtcFake.sentSystemMsgs) != 1 {
+			t.Fatalf("expected 1 stream operate notification, got %d", len(rtcFake.sentSystemMsgs))
+		}
+		op := rtcFake.sentSystemMsgs[0].GetStreamOperateData().GetOperation()[0]
+		if op.GetCameraOnEntry() != nil || op.GetMicrophoneOnEntry() == nil || op.GetMicrophoneOnEntry().Value {
+			t.Fatalf("unexpected stream operate payload: %+v", op)
+		}
+	})
+
+	t.Run("allow_microphone_only_does_not_disable_camera", func(t *testing.T) {
+		store := &secMeetingStorage{meetings: map[string]*model.MeetingInfo{
+			"m_track": {MeetingID: "m_track", CreatorUserID: "host_1", Status: constant.InProgress},
+		}}
+		rtcFake := &secMeetingRtc{
+			roomExists: true,
+			roomMeta: &pbmeeting.MeetingMetadata{
+				Detail: &pbmeeting.MeetingInfoSetting{
+					Info: &pbmeeting.MeetingInfo{
+						SystemGenerated:       &pbmeeting.SystemGeneratedMeetingInfo{MeetingID: "m_track", CreatorUserID: "host_1"},
+						CreatorDefinedMeeting: &pbmeeting.CreatorDefinedMeetingInfo{HostUserID: "host_1"},
+					},
+					Setting: &pbmeeting.MeetingSetting{
+						CanParticipantsEnableCamera:     true,
+						CanParticipantsUnmuteMicrophone: true,
+					},
+				},
+			},
+		}
+		srv := newSecServer(store, rtcFake)
+		if _, err := srv.SetPersonalMeetingSettings(ctx, &pbmeeting.SetPersonalMeetingSettingsReq{
+			MeetingID:         "m_track",
+			UserID:            "guest_1",
+			MicrophoneOnEntry: wrapperspb.Bool(true),
+		}); err != nil {
+			t.Fatalf("SetPersonalMeetingSettings failed: %v", err)
+		}
+		if len(rtcFake.toggleCalls) != 0 {
+			t.Fatalf("expected no track mute when requesting mic on under permissive policy, got %v", rtcFake.toggleCalls)
+		}
+
+		// When room policy disallows unmuting mic (still allowing camera), requesting mic on only mutes audio.
+		rtcFake.roomMeta.Detail.Setting.CanParticipantsUnmuteMicrophone = false
+		if _, err := srv.SetPersonalMeetingSettings(ctx, &pbmeeting.SetPersonalMeetingSettingsReq{
+			MeetingID:         "m_track",
+			UserID:            "guest_1",
+			MicrophoneOnEntry: wrapperspb.Bool(true),
+		}); err != nil {
+			t.Fatalf("SetPersonalMeetingSettings under restricted mic policy failed: %v", err)
+		}
+		if !slices.Equal(rtcFake.toggleCalls, []string{"guest_1:audio:true"}) {
+			t.Fatalf("expected only audio enforced without touching video, got %v", rtcFake.toggleCalls)
+		}
+	})
+
+	t.Run("missing_detail_and_limit_setting_do_not_panic", func(t *testing.T) {
+		store := &secMeetingStorage{meetings: map[string]*model.MeetingInfo{
+			"m_nil_detail": {MeetingID: "m_nil_detail", CreatorUserID: "host_1", Status: constant.InProgress},
+		}}
+		rtcFake := &secMeetingRtc{
+			roomExists: true,
+			roomMeta: &pbmeeting.MeetingMetadata{
+				Detail: nil,
+				PersonalData: []*pbmeeting.PersonalData{
+					{UserID: "guest_1", LimitSetting: nil},
+				},
+			},
+		}
+		srv := newSecServer(store, rtcFake)
+		if _, err := srv.SetPersonalMeetingSettings(ctx, &pbmeeting.SetPersonalMeetingSettingsReq{
+			MeetingID:         "m_nil_detail",
+			UserID:            "guest_1",
+			CameraOnEntry:     wrapperspb.Bool(true),
+			MicrophoneOnEntry: wrapperspb.Bool(false),
+		}); err != nil {
+			t.Fatalf("SetPersonalMeetingSettings with nil Detail failed: %v", err)
+		}
+		if !slices.Equal(rtcFake.toggleCalls, []string{"guest_1:video:true", "guest_1:audio:true"}) {
+			t.Fatalf("expected nil setting defaults to enforce mute on requested tracks without panic, got %v", rtcFake.toggleCalls)
+		}
+		if !rtcFake.roomMeta.PersonalData[0].LimitSetting.CameraOnEntry || rtcFake.roomMeta.PersonalData[0].LimitSetting.MicrophoneOnEntry {
+			t.Fatalf("unexpected updated limit setting: %+v", rtcFake.roomMeta.PersonalData[0].LimitSetting)
+		}
+	})
 }

@@ -32,6 +32,7 @@ import (
 )
 
 type meetingServer struct {
+	pbmeeting.UnimplementedMeetingServiceServer
 	meetingStorageHandler controller.Meeting
 	RegisterCenter        registry.SvcDiscoveryRegistry
 	meetingRtc            rtc.MeetingRtc

@@ -31,11 +31,26 @@ return 0
 `)
 
 type signalAdmission struct {
-	redis redis.UniversalClient
-	proxy *httputil.ReverseProxy
+	versions map[string]bool
+	redis    redis.UniversalClient
+	proxy    *httputil.ReverseProxy
 }
 
 func NewProtectedLiveKit(conf *config.RTC, rdb redis.UniversalClient) (*LiveKit, error) {
+	versions := conf.SignalVersions
+	if versions == nil {
+		versions = []string{"v0", "v1"}
+	}
+	if len(versions) == 0 {
+		return nil, errors.New("no signaling versions enabled")
+	}
+	enabled := make(map[string]bool)
+	for _, v := range versions {
+		if (v != "v0" && v != "v1") || enabled[v] {
+			return nil, errors.New("unknown or duplicate signaling version")
+		}
+		enabled[v] = true
+	}
 	upstream, err := url.Parse(conf.InnerURL)
 	if err != nil || upstream.Host == "" || upstream.User != nil || upstream.RawQuery != "" || upstream.Fragment != "" ||
 		(upstream.Path != "" && upstream.Path != "/") || conf.ApiKey == "" || conf.ApiSecret == "" || rdb == nil {
@@ -61,7 +76,7 @@ func NewProtectedLiveKit(conf *config.RTC, rdb redis.UniversalClient) (*LiveKit,
 		http.Error(w, "signaling unavailable", http.StatusBadGateway)
 	}
 	x := newLiveKit(conf)
-	x.admission = &signalAdmission{redis: rdb, proxy: proxy}
+	x.admission = &signalAdmission{redis: rdb, proxy: proxy, versions: enabled}
 	return x, nil
 }
 
@@ -163,6 +178,17 @@ type signalClaims struct {
 func (x *LiveKit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	validate := r.URL.Path == "/rtc/validate" || r.URL.Path == "/rtc/v1/validate"
 	v1 := r.URL.Path == "/rtc/v1" || r.URL.Path == "/rtc/v1/validate"
+	version := "v0"
+	if v1 {
+		version = "v1"
+	} else if r.URL.Path != "/rtc" && !validate {
+		http.Error(w, "unsupported signaling version", http.StatusNotFound)
+		return
+	}
+	if !x.admission.versions[version] {
+		http.Error(w, "signaling version disabled", http.StatusNotFound)
+		return
+	}
 	if validate && r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", http.MethodGet)
@@ -170,8 +196,12 @@ func (x *LiveKit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if r.Method != http.MethodGet || (r.URL.Path != "/rtc" && !v1 && !validate) || r.URL.Query().Has("publish") {
-		http.NotFound(w, r)
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Query().Has("publish") {
+		http.Error(w, "unsupported signaling parameter", http.StatusBadRequest)
 		return
 	}
 	raw := r.URL.Query().Get("access_token")
@@ -190,14 +220,6 @@ func (x *LiveKit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid signaling ticket", http.StatusUnauthorized)
 		return
 	}
-	// LiveKit v1 can merge attributes from a wrapped join request. For
-	// participants allowed to edit attributes, keep signaling on v0 and omit
-	// client-supplied attributes so the signed generation governs admission.
-	if claims.Video.GetCanUpdateOwnMetadata() && (v1 || r.URL.Query().Has("join_request")) {
-		http.NotFound(w, r)
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 7*time.Second)
 	defer cancel()
 	key := admissionKey(claims.Video.Room, claims.Subject)
@@ -225,6 +247,19 @@ func (x *LiveKit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "signaling ticket revoked", http.StatusForbidden)
 		return
 	}
+	// Check revocation first: a rejected ticket must never trigger a v0 retry.
+	// LiveKit v1 can merge attributes from a wrapped join request. For
+	// participants allowed to edit attributes, keep signaling on v0 and omit
+	// client-supplied attributes so the signed generation governs admission.
+	if claims.Video.GetCanUpdateOwnMetadata() && (v1 || r.URL.Query().Has("join_request")) {
+		if v1 && x.admission.versions["v0"] {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "unsupported join attributes", http.StatusForbidden)
+		}
+		return
+	}
+
 	upstream := *x.admission.proxy
 	upstream.ModifyResponse = func(_ *http.Response) error { release(); return nil }
 	request := r.Clone(r.Context())

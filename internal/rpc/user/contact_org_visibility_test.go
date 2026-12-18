@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/contactrpc"
@@ -106,6 +105,7 @@ func (s *visibilityStubContactDB) SetOrgMemberVisibility(_ context.Context, visi
 	s.memberVisibility = model.NormalizeOrgMemberVisibility(visibility)
 	return nil
 }
+func (s *visibilityStubContactDB) GetOrgCode(context.Context) (string, error) { return "O00001", nil }
 func (s *visibilityStubContactDB) EnsureOrgCode(_ context.Context) (string, error) {
 	return "O00001", nil
 }
@@ -236,11 +236,6 @@ func (s *profileStubUserCtrl) Create(_ context.Context, _ []*model.User) error {
 func (s *profileStubUserCtrl) GetByAccount(_ context.Context, _ string) (*model.User, error) {
 	return nil, errs.ErrRecordNotFound
 }
-func (s *profileStubUserCtrl) StoreToken(_ context.Context, _, _ string) error { return nil }
-func (s *profileStubUserCtrl) GetToken(_ context.Context, _ string) (string, error) {
-	return "", nil
-}
-func (s *profileStubUserCtrl) ClearUserToken(_ context.Context, _ string) error { return nil }
 func (s *profileStubUserCtrl) GenerateUserID(_ context.Context) (string, error) { return "u1", nil }
 func (s *profileStubUserCtrl) TakeByExactIdentifier(_ context.Context, keyword string) (*model.User, error) {
 	for _, user := range s.users {
@@ -284,9 +279,6 @@ func (s *profileStubUserCtrl) SearchByPrefix(_ context.Context, _, _ string, _ [
 }
 func (s *profileStubUserCtrl) ListAll(_ context.Context, _ string, _, _ int64) ([]*model.User, int64, error) {
 	return nil, 0, nil
-}
-func (s *profileStubUserCtrl) StoreTokenWithTTL(_ context.Context, _, _ string, _ time.Duration) error {
-	return nil
 }
 func (s *profileStubUserCtrl) IncrementAuthEpoch(_ context.Context, _, _ string) (int64, error) {
 	return 0, nil

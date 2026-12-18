@@ -23,33 +23,6 @@ type orgPageReader struct {
 	users, departments, members, records *mongo.Collection
 }
 
-// Repair data created before employee numbers and department codes were assigned on writes.
-// The management views stay read-only with respect to member profiles and history.
-func (a *ApiAdmin) backfillLegacyOrg(ctx context.Context) error {
-	depts, _, err := a.contactDB.ListDepartments(ctx)
-	if err != nil || len(depts) == 0 {
-		return err
-	}
-	members, err := a.contactDB.ListAllDepartmentMembers(ctx)
-	if err != nil {
-		return err
-	}
-	ids := make([]string, 0, len(members))
-	seen := make(map[string]bool, len(members))
-	for _, member := range members {
-		if !seen[member.UserID] {
-			seen[member.UserID] = true
-			ids = append(ids, member.UserID)
-		}
-	}
-	users, err := a.findOrgUsersByID(ctx, ids)
-	if err != nil {
-		return err
-	}
-	_, err = a.ensureExistingOrgBackfill(ctx, depts, members, users)
-	return err
-}
-
 func newOrgPageReader(db *mongo.Database) *orgPageReader {
 	return &orgPageReader{db.Collection("user"), db.Collection("org_department"), db.Collection("user_department_member"), db.Collection("org_employee_record")}
 }
@@ -194,7 +167,7 @@ func (a *ApiAdmin) orgOverview(ctx context.Context) (gin.H, error) {
 	}
 	var orgCode string
 	if len(depts) > 0 {
-		orgCode, err = a.contactDB.EnsureOrgCode(ctx)
+		orgCode, err = a.contactDB.GetOrgCode(ctx)
 		if err != nil {
 			return nil, err
 		}

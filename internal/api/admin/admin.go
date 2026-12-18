@@ -552,26 +552,7 @@ func (a *ApiAdmin) SetUserStatus(c *gin.Context) {
 		apiresp.GinSuccess(c, resp)
 		return
 	}
-	if a.userStorageHandler == nil {
-		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("user storage unavailable"))
-		return
-	}
-	users, err := a.userStorageHandler.FindWithError(c, []string{uid})
-	if err != nil || len(users) == 0 || users[0] == nil {
-		apiresp.GinError(c, servererrs.ErrUserAccountNotFoundErr.WrapMsg("user not found"))
-		return
-	}
-	if _, err := a.userStorageHandler.UpdateStatusAndBumpEpoch(c, uid, users[0].Account, req.Status); err != nil {
-		apiresp.GinError(c, err)
-		return
-	}
-	if req.Status == model.UserStatusDisabled {
-		_ = a.userStorageHandler.ClearUserToken(c, uid)
-		if a.eventHub != nil {
-			_ = a.eventHub.PublishSessionKickedTargets(c, uid, model.RevokeReasonAccountDisabled, "", nil)
-		}
-	}
-	apiresp.GinSuccess(c, gin.H{"updated": true})
+	apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
 }
 
 func (a *ApiAdmin) ForceLogoutUser(c *gin.Context) {
@@ -614,16 +595,5 @@ func (a *ApiAdmin) ForceLogoutUser(c *gin.Context) {
 		apiresp.GinSuccess(c, resp)
 		return
 	}
-	if a.userStorageHandler != nil {
-		if bump {
-			if users, err := a.userStorageHandler.FindByUserIDs(c, []string{uid}); err == nil && len(users) > 0 && users[0] != nil {
-				_, _ = a.userStorageHandler.IncrementAuthEpoch(c, uid, users[0].Account)
-			}
-		}
-		_ = a.userStorageHandler.ClearUserToken(c, uid)
-	}
-	if a.eventHub != nil {
-		_ = a.eventHub.PublishSessionKickedTargets(c, uid, reason, "", nil)
-	}
-	apiresp.GinSuccess(c, gin.H{"kicked": true})
+	apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
 }

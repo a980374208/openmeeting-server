@@ -2,18 +2,22 @@ package meeting
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"sort"
+	"strings"
+
 	"github.com/golang/protobuf/jsonpb"
 	"github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/convert"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
 	pbuser "github.com/openimsdk/protocol/openmeeting/user"
+	"github.com/openimsdk/protocol/wrapperspb"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/utils/timeutil"
-	"reflect"
-	"sort"
-	"strings"
 )
 
 func (s *meetingServer) getHostUserID(metadata *pbmeeting.MeetingMetadata) string {
@@ -157,7 +161,7 @@ func (s *meetingServer) generateMeetingMetaData(ctx context.Context, info *model
 	}
 	setting := &pbmeeting.MeetingSetting{}
 	if info.Setting != "" {
-		unMarshal := jsonpb.Unmarshaler{}
+		unMarshal := jsonpb.Unmarshaler{AllowUnknownFields: true}
 		if err := unMarshal.Unmarshal(strings.NewReader(info.Setting), setting); err != nil {
 			return nil, errs.WrapMsg(err, "unMarshal db data failed")
 		}
@@ -285,7 +289,7 @@ func (s *meetingServer) getMeetingDetailSettingWithUserMap(ctx context.Context, 
 	}
 	if info.Setting != "" {
 		setting := &pbmeeting.MeetingSetting{}
-		unMarshal := jsonpb.Unmarshaler{}
+		unMarshal := jsonpb.Unmarshaler{AllowUnknownFields: true}
 		if err := unMarshal.Unmarshal(strings.NewReader(info.Setting), setting); err != nil {
 			return nil, errs.WrapMsg(err, "unMarshal db data failed")
 		}
@@ -340,22 +344,21 @@ func (s *meetingServer) generateMeetingMetaData4Create(ctx context.Context, req 
 	return metaData, nil
 }
 
-func (s *meetingServer) getDBUpdateData(ctx context.Context, info *model.MeetingInfo, req *pbmeeting.UpdateMeetingRequest) *map[string]any {
+func (s *meetingServer) getDBUpdateData(ctx context.Context, info *model.MeetingInfo, req *pbmeeting.UpdateMeetingRequest) (*map[string]any, error) {
 	updateData := map[string]any{}
 
 	// Update main fields
 	s.updateMainFields(ctx, &updateData, req)
-	log.ZDebug(ctx, "after update main fields", "update data:", updateData)
 
 	// Update repeat info
 	s.updateRepeatInfo(&updateData, req)
-	log.ZDebug(ctx, "after update repeat info fields", "update data:", updateData)
 
 	// Update settings
-	s.updateSettings(info, &updateData, req)
-	log.ZDebug(ctx, "after update setting fields", "update data:", updateData)
+	if err := s.updateSettings(info, updateData, req); err != nil {
+		return nil, err
+	}
 
-	return &updateData
+	return &updateData, nil
 }
 
 func (s *meetingServer) updateMainFields(ctx context.Context, updateData *map[string]any, req *pbmeeting.UpdateMeetingRequest) {
@@ -407,41 +410,45 @@ func (s *meetingServer) updateRepeatInfo(updateData *map[string]any, req *pbmeet
 	}
 }
 
-func (s *meetingServer) updateSettings(info *model.MeetingInfo, updateData *map[string]any, req *pbmeeting.UpdateMeetingRequest) {
-	setting := &pbmeeting.MeetingSetting{}
+func (s *meetingServer) updateSettings(info *model.MeetingInfo, updateData map[string]any, req *pbmeeting.UpdateMeetingRequest) error {
+	// Validate known fields, then patch only supplied keys. A protobuf round trip
+	// would discard future fields and omit explicit false values.
+	fields := make(map[string]json.RawMessage)
 	if info.Setting != "" {
-		unMarshal := jsonpb.Unmarshaler{}
-		if err := unMarshal.Unmarshal(strings.NewReader(info.Setting), setting); err != nil {
-			return
+		decoder := jsonpb.Unmarshaler{AllowUnknownFields: true}
+		if err := json.Unmarshal([]byte(info.Setting), &fields); err != nil || fields == nil {
+			return errors.New("invalid stored meeting settings JSON")
+		}
+		if err := decoder.Unmarshal(strings.NewReader(info.Setting), &pbmeeting.MeetingSetting{}); err != nil {
+			return errors.New("invalid stored meeting setting value")
 		}
 	}
-
-	updateSetting := false
-	updateSettingField := func(field interface{}, ptr interface{}) {
-		val := reflect.ValueOf(ptr)
-		if !(val.Kind() == reflect.Ptr && val.IsNil()) {
-			updateSetting = true
-			v := val.Elem().FieldByName("Value")
-			reflect.ValueOf(field).Elem().Set(v)
+	changed := false
+	patch := func(key string, value *wrapperspb.BoolValue) {
+		if value != nil {
+			changed = true
+			if value.Value {
+				fields[key] = json.RawMessage("true")
+			} else {
+				fields[key] = json.RawMessage("false")
+			}
 		}
 	}
-
-	updateSettingField(&setting.CanParticipantsEnableCamera, req.CanParticipantsEnableCamera)
-	updateSettingField(&setting.CanParticipantsUnmuteMicrophone, req.CanParticipantsUnmuteMicrophone)
-	updateSettingField(&setting.CanParticipantsShareScreen, req.CanParticipantsShareScreen)
-	updateSettingField(&setting.DisableCameraOnJoin, req.DisableCameraOnJoin)
-	updateSettingField(&setting.DisableMicrophoneOnJoin, req.DisableMicrophoneOnJoin)
-	updateSettingField(&setting.CanParticipantJoinMeetingEarly, req.CanParticipantJoinMeetingEarly)
-	updateSettingField(&setting.AudioEncouragement, req.AudioEncouragement)
-	updateSettingField(&setting.LockMeeting, req.LockMeeting)
-	updateSettingField(&setting.VideoMirroring, req.VideoMirroring)
-
-	if updateSetting {
-		marshal := jsonpb.Marshaler{}
-		updateString, err := marshal.MarshalToString(setting)
+	patch("canParticipantsEnableCamera", req.CanParticipantsEnableCamera)
+	patch("canParticipantsUnmuteMicrophone", req.CanParticipantsUnmuteMicrophone)
+	patch("canParticipantsShareScreen", req.CanParticipantsShareScreen)
+	patch("disableCameraOnJoin", req.DisableCameraOnJoin)
+	patch("disableMicrophoneOnJoin", req.DisableMicrophoneOnJoin)
+	patch("canParticipantJoinMeetingEarly", req.CanParticipantJoinMeetingEarly)
+	patch("audioEncouragement", req.AudioEncouragement)
+	patch("lockMeeting", req.LockMeeting)
+	patch("videoMirroring", req.VideoMirroring)
+	if changed {
+		encoded, err := json.Marshal(fields)
 		if err != nil {
-			return
+			return errors.New("cannot encode meeting settings")
 		}
-		(*updateData)["setting"] = updateString
+		updateData["setting"] = string(encoded)
 	}
+	return nil
 }

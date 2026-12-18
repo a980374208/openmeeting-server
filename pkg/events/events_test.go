@@ -99,3 +99,116 @@ func TestHubPublishDurableAndEphemeralUseAtomicScriptAndShard(t *testing.T) {
 		t.Fatalf("unexpected envelope inside sharded ephemeral message: %v %+v", err, env)
 	}
 }
+
+func TestSessionEventWriterAndReader(t *testing.T) {
+	ctx := context.Background()
+	rdb := &stubEventsRedis{}
+	hub := NewHub(rdb)
+	read := func() []byte {
+		t.Helper()
+		uid, raw, ok := ParseShardedUserEvent([]byte(rdb.publishedRaw))
+		if !ok || uid != "u" {
+			t.Fatal("invalid routing")
+		}
+		var f sessionFrame
+		if err := json.Unmarshal(raw, &f); err != nil || f.Major != 1 || f.Minor != 0 || f.Required == nil || f.Capabilities == nil {
+			t.Fatal("missing session contract")
+		}
+		return raw
+	}
+	for _, tc := range []struct {
+		exclude string
+		ids     []string
+		scope   string
+	}{
+		{"", nil, all}, {"keep", nil, keep}, {"keep", []string{"s"}, target}, {"", []string{"s"}, target},
+	} {
+		if err := hub.PublishSessionKickedTargets(ctx, "u", "logout", tc.exclude, tc.ids); err != nil {
+			t.Fatal(err)
+		}
+		raw := read()
+		k, err := DecodeSessionEvent(raw)
+		if err != nil || kickScope(k) != tc.scope || k.KeepSessionID != tc.exclude {
+			t.Fatal("changed scope")
+		}
+		var old Envelope
+		if json.Unmarshal(raw, &old) != nil || old.Type != TypeSessionKicked {
+			t.Fatal("old reader incompatible")
+		}
+		var previous SessionKickedPayload
+		if json.Unmarshal(old.Payload, &previous) != nil || kickScope(previous) != tc.scope {
+			t.Fatal("legacy scope mismatch")
+		}
+	}
+	if err := hub.PublishSessionKickedTargets(ctx, "u", "logout", "", []string{}); err == nil {
+		t.Fatal("empty target broadcast")
+	}
+	if err := hub.PublishSessionDevicesChanged(ctx, "u", map[string]any{"activeSessions": []string{}, "trigger": "login"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeSessionEvent(read()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeSessionEvent(KickNotice("logout", 1)); err == nil {
+		t.Fatal("socket notice accepted as broadcast")
+	}
+	for _, raw := range []string{
+		`{"type":"session.devices_changed","payload":{"activeSessions":[],"trigger":"login"}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout"}}`,
+		`{"type":"session.devices_changed","major":1,"minor":2,"capabilities":["future"],"requiredCapabilities":[],"payload":{"activeSessions":[],"extra":true}}`,
+	} {
+		if _, err := DecodeSessionEvent([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range []string{
+		`{"type":"session.kicked","major":1,"minor":0,"capabilities":["targetSessionIDs"],"requiredCapabilities":["targetSessionIDs"],"payload":{"reason":"logout"}}`,
+		`{"type":"session.kicked","major":1,"minor":null,"capabilities":["allSessions"],"requiredCapabilities":["allSessions"],"payload":{"reason":"logout"}}`,
+		`{"type":"session.kicked","major":1,"minor":0,"capabilities":[],"requiredCapabilities":["allSessions"],"payload":{"reason":"logout"}}`,
+		`{"type":"session.kicked","major":1,"major":2,"payload":{"reason":"logout"}}`,
+		`{"type":"session.devices_changed","major":1,"minor":0,"capabilities":[],"requiredCapabilities":null,"payload":{"activeSessions":[]}}`,
+		`{"type":"session.devices_changed","payload":{"activeSessions":[],"future":true}}`,
+		`{"type":"session.devices_changed","payload":{"activeSessions":[null]}}`,
+	} {
+		if _, err := DecodeSessionEvent([]byte(raw)); err == nil {
+			t.Fatal("invalid contract accepted")
+		}
+	}
+}
+
+func TestPublishSessionKickedTargetsSelfRevokeAndCrossDevice(t *testing.T) {
+	ctx := context.Background()
+	rdb := &stubEventsRedis{}
+	hub := NewHub(rdb)
+
+	// Self-revoke MUST NOT set KeepSessionID == targetSessionID, otherwise DecodeSessionEvent rejects overlap.
+	if err := hub.PublishSessionKickedTargets(ctx, "u1", "token_revoked", "s_self", []string{"s_self"}); err == nil {
+		t.Fatal("expected PublishSessionKickedTargets to reject overlapping keepSessionID and targetSessionID")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		targetID string
+	}{
+		{name: "self_revoke", targetID: "s_self"},
+		{name: "cross_device_revoke", targetID: "s_other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb.publishedRaw = ""
+			if err := hub.PublishSessionKickedTargets(ctx, "u1", "token_revoked", "", []string{tc.targetID}); err != nil {
+				t.Fatalf("PublishSessionKickedTargets failed: %v", err)
+			}
+			uid, raw, ok := ParseShardedUserEvent([]byte(rdb.publishedRaw))
+			if !ok || uid != "u1" {
+				t.Fatalf("unexpected sharded event: ok=%v uid=%q raw=%s", ok, uid, rdb.publishedRaw)
+			}
+			k, err := DecodeSessionEvent(raw)
+			if err != nil {
+				t.Fatalf("DecodeSessionEvent failed: %v", err)
+			}
+			if k.KeepSessionID != "" || len(k.TargetSessionIDs) != 1 || k.TargetSessionIDs[0] != tc.targetID {
+				t.Fatalf("unexpected decoded payload: %+v", k)
+			}
+		})
+	}
+}

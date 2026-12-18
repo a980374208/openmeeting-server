@@ -9,7 +9,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
-	cmConstant "github.com/openimsdk/openmeeting-server/pkg/common/constant"
 	"github.com/openimsdk/openmeeting-server/pkg/common/inflight"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache"
@@ -19,7 +18,6 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/constant"
-	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/apiresp"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
@@ -38,39 +36,22 @@ const (
 )
 
 type MW struct {
-	client           pbuser.UserClient
 	sessionClient    sessionrpc.SessionAuthServiceClient
 	tokenVerify      *token.Token
 	rdb              goredis.UniversalClient
-	allowLegacyToken bool
 	accessVerGraceMs int64
 	ackGroup         inflight.Group[struct{}]
 }
 
-func New(c pbuser.UserClient, t *token.Token) *MW {
-	return &MW{
-		client:           c,
-		tokenVerify:      t,
-		allowLegacyToken: true,
-		accessVerGraceMs: 30_000,
-	}
-}
-
-func NewWithSession(c pbuser.UserClient, sc sessionrpc.SessionAuthServiceClient, t *token.Token, rdb goredis.UniversalClient, tokCfg config.TokenConfig) *MW {
-	allowLegacy := true
-	if tokCfg.AllowLegacyToken != nil {
-		allowLegacy = *tokCfg.AllowLegacyToken
-	}
+func NewWithSession(sc sessionrpc.SessionAuthServiceClient, t *token.Token, rdb goredis.UniversalClient, tokCfg config.TokenConfig) *MW {
 	graceMs := int64(tokCfg.AccessVersionGraceSeconds) * 1000
 	if graceMs <= 0 {
 		graceMs = 30_000
 	}
 	return &MW{
-		client:           c,
 		sessionClient:    sc,
 		tokenVerify:      t,
 		rdb:              rdb,
-		allowLegacyToken: allowLegacy,
 		accessVerGraceMs: graceMs,
 	}
 }
@@ -203,33 +184,13 @@ func (o *MW) CheckTokenWS(c *gin.Context) {
 }
 
 func (o *MW) validateSession(c *gin.Context, claims *token.AccessClaims, rawToken string) (*sessionrpc.ValidateAccessTokenResp, error) {
-	// Legacy JWT without sessionID claim.
-	if claims.SessionID == "" {
-		if !o.allowLegacyToken {
-			return nil, errs.ErrTokenInvalid.WrapMsg("legacy token disabled")
-		}
-		if o.rdb != nil {
-			_, epochEntry, rErr := redisCache.GetSessionAndUserEpochDirect(c, o.rdb, "", claims.UserID)
-			if rErr == nil && epochEntry != nil {
-				if epochEntry.Status == model.UserStatusDisabled {
-					return nil, servererrs.ErrAccountDisabled.WrapMsg("account is disabled")
-				}
-				if epochEntry.AuthEpoch > claims.AuthEpoch {
-					return nil, servererrs.ErrPasswordChanged.WrapMsg("credentials expired")
-				}
-			}
-		}
-		if err := o.isValidLegacyToken(c, claims.UserID, rawToken); err != nil {
-			return nil, err
-		}
-		return &sessionrpc.ValidateAccessTokenResp{
-			UserID:        claims.UserID,
-			Platform:      model.PlatformLegacy,
-			PlatformGroup: model.PlatformGroupLegacy,
-			AuthEpoch:     claims.AuthEpoch,
-		}, nil
-	}
+	return o.validateSessionAt(c, claims, rawToken, time.Now().UnixMilli())
+}
 
+func (o *MW) validateSessionAt(c *gin.Context, claims *token.AccessClaims, rawToken string, nowMs int64) (*sessionrpc.ValidateAccessTokenResp, error) {
+	if strings.TrimSpace(claims.SessionID) == "" {
+		return nil, errs.ErrTokenInvalid.WrapMsg("sessionID required")
+	}
 	// Fast path: direct Redis MGET without extra gRPC hop.
 	if o.rdb != nil {
 		sessEntry, epochEntry, rErr := redisCache.GetSessionAndUserEpochDirect(c, o.rdb, claims.SessionID, claims.UserID)
@@ -243,11 +204,13 @@ func (o *MW) validateSession(c *gin.Context, claims *token.AccessClaims, rawToke
 			if sessEntry.Status != model.SessionStatusActive {
 				return nil, controller.MapRevokeReasonErr(sessEntry.RevokedReason)
 			}
+			if model.IsRetiredLegacySession(sessEntry.DeviceID, sessEntry.Platform, sessEntry.PlatformGroup, sessEntry.LegacySingleToken) {
+				return nil, servererrs.ErrSessionRevoked.WrapMsg("legacy session retired")
+			}
 			if claims.AuthEpoch != epochEntry.AuthEpoch || sessEntry.AuthEpoch != epochEntry.AuthEpoch {
 				return nil, servererrs.ErrPasswordChanged.WrapMsg("credentials expired")
 			}
-			nowMs := time.Now().UnixMilli()
-			if sessEntry.ExpiresAtMs > 0 && nowMs > sessEntry.ExpiresAtMs {
+			if sessEntry.ExpiresAtMs <= 0 || nowMs >= sessEntry.ExpiresAtMs {
 				return nil, servererrs.ErrRefreshTokenExpired.WrapMsg("session expired")
 			}
 			if claims.TokenVersion == sessEntry.TokenVersion {
@@ -284,18 +247,7 @@ func (o *MW) validateSession(c *gin.Context, claims *token.AccessClaims, rawToke
 	if o.sessionClient != nil {
 		return o.sessionClient.ValidateAccessToken(c, &sessionrpc.ValidateAccessTokenReq{Token: rawToken})
 	}
-	if err := o.isValidLegacyToken(c, claims.UserID, rawToken); err != nil {
-		return nil, err
-	}
-	return &sessionrpc.ValidateAccessTokenResp{
-		UserID:        claims.UserID,
-		SessionID:     claims.SessionID,
-		DeviceID:      claims.DeviceID,
-		Platform:      claims.Platform,
-		PlatformGroup: claims.PlatformGroup,
-		TokenVersion:  claims.TokenVersion,
-		AuthEpoch:     claims.AuthEpoch,
-	}, nil
+	return nil, errs.ErrInternalServer.WrapMsg("session service unavailable")
 }
 
 func sessionRespFromCache(claims *token.AccessClaims, entry *cache.SessionCacheEntry) *sessionrpc.ValidateAccessTokenResp {
@@ -308,27 +260,6 @@ func sessionRespFromCache(claims *token.AccessClaims, entry *cache.SessionCacheE
 		TokenVersion:  entry.TokenVersion,
 		AuthEpoch:     entry.AuthEpoch,
 	}
-}
-
-func (o *MW) isValidLegacyToken(c *gin.Context, userID, userToken string) error {
-	if o.client == nil {
-		return errs.ErrInternalServer.WrapMsg("user rpc unavailable")
-	}
-	resp, err := o.client.GetUserToken(c, &pbuser.GetUserTokenReq{UserID: userID})
-	if err != nil {
-		return err
-	}
-	if resp.Token == cmConstant.KickOffMeetingMsg {
-		return servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting, please login again")
-	}
-	if resp.Token != "" && resp.Token != userToken {
-		log.ZDebug(c, "token not match", "userID", userID)
-		return servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting for login duplicated, please login again")
-	}
-	if resp.Token == "" || resp.Token != userToken {
-		return errs.ErrTokenExpired.Wrap()
-	}
-	return nil
 }
 
 func (o *MW) bindSessionContext(c *gin.Context, sess *sessionrpc.ValidateAccessTokenResp) {

@@ -216,6 +216,9 @@ func (c *ContactMgo) EnsureDepartmentPath(ctx context.Context, slashPath string)
 	if len(segments) == 0 {
 		return nil, nil
 	}
+	if _, err := c.EnsureOrgCode(ctx); err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
 	parentID := ""
 	ancestorPath := "/"
@@ -489,6 +492,18 @@ func (c *ContactMgo) nextSequence(ctx context.Context, seqDocID string) (int64, 
 		return 0, errs.Wrap(err)
 	}
 	return doc.Seq, nil
+}
+
+func (c *ContactMgo) GetOrgCode(ctx context.Context) (string, error) {
+	if c.metaColl == nil {
+		return "O00001", nil
+	}
+	var doc orgMetaDoc
+	err := c.metaColl.FindOne(ctx, bson.M{"_id": orgCodeMetaDocID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return "", nil
+	}
+	return doc.Code, err
 }
 
 func (c *ContactMgo) EnsureOrgCode(ctx context.Context) (string, error) {

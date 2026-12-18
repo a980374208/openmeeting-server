@@ -8,46 +8,50 @@ import (
 
 	"github.com/gin-gonic/gin"
 	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
+	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
+	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/constant"
-	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/mw"
 	"google.golang.org/grpc"
 )
 
 type fakeUserClient struct {
-	pbuser.UserClient
+	sessionrpc.SessionAuthServiceClient
 	storedToken string
 	tokenErr    error
 	seenOpID    string
 }
 
-func (f *fakeUserClient) GetUserToken(ctx context.Context, _ *pbuser.GetUserTokenReq, _ ...grpc.CallOption) (*pbuser.GetUserTokenResp, error) {
+func (f *fakeUserClient) ValidateAccessToken(ctx context.Context, req *sessionrpc.ValidateAccessTokenReq, _ ...grpc.CallOption) (*sessionrpc.ValidateAccessTokenResp, error) {
 	if v, ok := ctx.Value(constant.OperationID).(string); ok {
 		f.seenOpID = v
 	}
 	if f.tokenErr != nil {
 		return nil, f.tokenErr
 	}
-	return &pbuser.GetUserTokenResp{Token: f.storedToken}, nil
+	if req.Token != f.storedToken {
+		return nil, servererrs.ErrKickOffMeeting.Wrap()
+	}
+	return &sessionrpc.ValidateAccessTokenResp{UserID: "u-001", SessionID: "s"}, nil
 }
 
 func TestWsEventsSyntheticOperationIDAndCheckTokenWS(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tok := token.New(1, "secret-123")
-	t1, err := tok.CreateToken("u-001")
+	t1, _, err := tok.CreateAccessToken(token.AccessClaims{UserID: "u-001", SessionID: "s"}, tok.Expires)
 	if err != nil {
 		t.Fatalf("CreateToken t1: %v", err)
 	}
-	t2, err := tok.CreateToken("u-001")
+	t2, _, err := tok.CreateAccessToken(token.AccessClaims{UserID: "u-001", SessionID: "s"}, tok.Expires)
 	if err != nil {
 		t.Fatalf("CreateToken t2: %v", err)
 	}
 
 	fake := &fakeUserClient{storedToken: t1}
-	mwApi := apiMw.New(fake, tok)
+	mwApi := apiMw.NewWithSession(fake, tok, nil, config.TokenConfig{})
 
 	r := gin.New()
 	r.Use(ensureSyntheticOperationID, mw.GinParseOperationID())
@@ -67,7 +71,7 @@ func TestWsEventsSyntheticOperationIDAndCheckTokenWS(t *testing.T) {
 		t.Fatalf("valid ws token status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
 	if fake.seenOpID == "" {
-		t.Fatalf("expected synthetic operationID in context passed to GetUserToken, got empty")
+		t.Fatalf("expected synthetic operationID in context passed to ValidateAccessToken, got empty")
 	}
 
 	// 2. Replaced token (second login stored t2) -> HTTP 401 + X-Api-Status-Code: duplicated_login.

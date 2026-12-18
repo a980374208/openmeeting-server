@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"sort"
 	"testing"
-	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/cachekey"
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/cache"
@@ -65,9 +64,9 @@ func (s *spyUserCache) DelKey(_ context.Context, key string) error {
 	*s.deletedKeys = append(*s.deletedKeys, key)
 	return nil
 }
-func (s *spyUserCache) AddKeys(keys ...string)           { s.keys = append(s.keys, keys...) }
-func (s *spyUserCache) ClearKeys()                       { s.keys = nil }
-func (s *spyUserCache) GetPreDelKeys() []string          { return s.keys }
+func (s *spyUserCache) AddKeys(keys ...string)                  { s.keys = append(s.keys, keys...) }
+func (s *spyUserCache) ClearKeys()                              { s.keys = nil }
+func (s *spyUserCache) GetPreDelKeys() []string                 { return s.keys }
 func (s *spyUserCache) SetRawRedisClient(redis.UniversalClient) {}
 func (s *spyUserCache) Copy() cache.Meta {
 	cp := make([]string, len(s.keys))
@@ -103,14 +102,6 @@ func (s *spyUserCache) DelUsersByAccount(accounts ...string) cache.User {
 func (s *spyUserCache) GetUserByAccount(_ context.Context, _ string) (*model.User, error) {
 	return nil, nil
 }
-func (s *spyUserCache) CacheUserToken(_ context.Context, _, _ string) error { return nil }
-func (s *spyUserCache) CacheUserTokenWithTTL(_ context.Context, _, _ string, _ time.Duration) error {
-	return nil
-}
-func (s *spyUserCache) GetUserToken(_ context.Context, _ string) (string, error) {
-	return "", nil
-}
-func (s *spyUserCache) ClearUserToken(_ context.Context, _ string) error { return nil }
 func (s *spyUserCache) GenerateUserID(_ context.Context) (string, error) { return "u1", nil }
 
 func TestUserStorageManager_InvalidatesDistinctUserIDAndAccountCacheKeys(t *testing.T) {

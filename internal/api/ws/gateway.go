@@ -326,17 +326,10 @@ func shouldDeliverSessionKick(c *clientConn, kick events.SessionKickedPayload) b
 				return true
 			}
 		}
-		if kick.KeepToken != "" && c.sessionID == "" && c.token != kick.KeepToken {
-			return true
-		}
 		return false
 	}
 	if kick.KeepSessionID != "" {
 		return c.sessionID != kick.KeepSessionID
-	}
-	if kick.KeepToken != "" {
-		isLegacy := c.sessionID == "" || c.platformGroup == model.PlatformGroupLegacy
-		return isLegacy && c.token != kick.KeepToken
 	}
 	return true
 }
@@ -363,30 +356,27 @@ func (g *Gateway) closeWithKick(target *clientConn, reason string) {
 
 func (g *Gateway) deliverToUser(userID string, raw []byte) {
 	var env events.Envelope
-	_ = json.Unmarshal(raw, &env)
-
+	if json.Unmarshal(raw, &env) != nil {
+		return
+	}
 	var kickPayload events.SessionKickedPayload
 	isKick := env.Type == events.TypeSessionKicked
 	outboundRaw := raw
-	kickReason := model.RevokeReasonDuplicatedLogin
-	if isKick {
-		_ = json.Unmarshal(env.Payload, &kickPayload)
-		if kickPayload.Reason != "" {
-			kickReason = kickPayload.Reason
+	kickReason := ""
+	if strings.HasPrefix(env.Type, "session.") {
+		var err error
+		kickPayload, err = events.DecodeSessionEvent(raw)
+		if err != nil {
+			return
 		}
-		// Never leak keepToken or targeting metadata to kicked clients.
-		sanitizedPayload, _ := json.Marshal(map[string]string{"reason": kickReason})
+	}
+	if isKick {
+		kickReason = kickPayload.Reason
 		ts := env.TimestampMs
 		if ts == 0 {
 			ts = time.Now().UnixMilli()
 		}
-		if clean, err := json.Marshal(events.Envelope{
-			Type:        events.TypeSessionKicked,
-			TimestampMs: ts,
-			Payload:     sanitizedPayload,
-		}); err == nil {
-			outboundRaw = clean
-		}
+		outboundRaw = events.KickNotice(kickReason, ts)
 	}
 
 	g.mu.RLock()
@@ -481,15 +471,14 @@ func (g *Gateway) registerConn(conn *clientConn) ([]*clientConn, <-chan struct{}
 		g.conns[conn.userID] = make(map[string]*clientConn)
 	}
 	// Multi-platform coexistence: supersede sockets sharing the same sessionID
-	// (or unnamed legacy connections), and also kick stale WebSockets in the same
+	// and stale WebSockets in the same
 	// single-active platform group (desktop/mobile) as defense-in-depth.
 	var stale []*clientConn
 	for _, existing := range g.conns[conn.userID] {
 		if existing.id == conn.id {
 			continue
 		}
-		sameSession := (conn.sessionID != "" && existing.sessionID == conn.sessionID) ||
-			(conn.sessionID == "" && existing.sessionID == "")
+		sameSession := existing.sessionID == conn.sessionID
 		sameExclusiveGroup := conn.sessionID != "" &&
 			existing.sessionID != "" &&
 			existing.sessionID != conn.sessionID &&
@@ -529,7 +518,7 @@ func (g *Gateway) unregisterConn(conn *clientConn) {
 // HandleEvents handles GET /ws/events?since_seq=<int64> with token authenticated in Header.
 func (g *Gateway) HandleEvents(c *gin.Context) {
 	userID := strings.TrimSpace(c.GetString(constant.OpUserID))
-	if userID == "" {
+	if userID == "" || strings.TrimSpace(c.GetString(apiMw.CtxSessionID)) == "" {
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
@@ -582,11 +571,7 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 			(conn.sessionID != "" && old.sessionID != "" && old.sessionID != conn.sessionID &&
 				isSingleActivePlatformGroup(conn.platformGroup) &&
 				old.platformGroup == conn.platformGroup) {
-			kickRaw, _ := json.Marshal(events.Envelope{
-				Type:        events.TypeSessionKicked,
-				TimestampMs: time.Now().UnixMilli(),
-				Payload:     json.RawMessage(`{"reason":"duplicated_login"}`),
-			})
+			kickRaw := events.KickNotice(model.RevokeReasonDuplicatedLogin, time.Now().UnixMilli())
 			old.enqueue(kickRaw)
 			go func(target *clientConn) {
 				time.Sleep(100 * time.Millisecond)
@@ -725,16 +710,19 @@ func (g *Gateway) checkHeartbeatSession(ctx context.Context, conn *clientConn) s
 	if g == nil || conn == nil {
 		return ""
 	}
+	if conn.sessionID == "" {
+		return model.RevokeReasonTokenRevoked
+	}
 	if g.rdb != nil {
 		sessEntry, epochEntry, rErr := redisCache.GetSessionAndUserEpochDirect(ctx, g.rdb, conn.sessionID, conn.userID)
 		if rErr == nil {
 			if epochEntry != nil && epochEntry.Status == model.UserStatusDisabled {
 				return model.RevokeReasonAccountDisabled
 			}
-			if conn.sessionID == "" {
-				return ""
-			}
 			if sessEntry != nil {
+				if model.IsRetiredLegacySession(sessEntry.DeviceID, sessEntry.Platform, sessEntry.PlatformGroup, sessEntry.LegacySingleToken) {
+					return model.RevokeReasonTokenRevoked
+				}
 				if sessEntry.UserID != "" && sessEntry.UserID != conn.userID {
 					return model.RevokeReasonTokenRevoked
 				}
@@ -747,7 +735,7 @@ func (g *Gateway) checkHeartbeatSession(ctx context.Context, conn *clientConn) s
 				if epochEntry != nil && sessEntry.AuthEpoch != epochEntry.AuthEpoch {
 					return model.RevokeReasonPasswordChanged
 				}
-				if sessEntry.ExpiresAtMs > 0 && time.Now().UnixMilli() > sessEntry.ExpiresAtMs {
+				if sessEntry.ExpiresAtMs <= 0 || time.Now().UnixMilli() >= sessEntry.ExpiresAtMs {
 					return "session_expired"
 				}
 				return ""
@@ -798,12 +786,7 @@ func (g *Gateway) readLoop(conn *clientConn) {
 				kickReason := g.checkHeartbeatSession(checkCtx, conn)
 				cancel()
 				if kickReason != "" {
-					sanitizedPayload, _ := json.Marshal(map[string]string{"reason": kickReason})
-					kickEnv, _ := json.Marshal(events.Envelope{
-						Type:        events.TypeSessionKicked,
-						TimestampMs: time.Now().UnixMilli(),
-						Payload:     sanitizedPayload,
-					})
+					kickEnv := events.KickNotice(kickReason, time.Now().UnixMilli())
 					conn.enqueue(kickEnv)
 					time.Sleep(80 * time.Millisecond)
 					g.closeWithKick(conn, kickReason)

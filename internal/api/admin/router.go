@@ -23,7 +23,6 @@ import (
 	"github.com/openimsdk/tools/db/redisutil"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
-	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/mw"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -106,12 +105,6 @@ func newAdminGinRouter(ctx context.Context, disCov discovery.SvcDiscoveryRegistr
 		return nil, nil, errs.WrapMsg(err, "resume organization write")
 	} else if restored != nil && u.eventHub != nil {
 		_ = u.eventHub.PublishOrgTreeUpdated(ctx, version)
-	}
-	backfillCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err = u.backfillLegacyOrg(backfillCtx)
-	cancel()
-	if err != nil {
-		log.ZWarn(ctx, "legacy organization backfill failed", err)
 	}
 
 	registerAdminRoutes(r, u)

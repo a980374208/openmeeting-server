@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -14,28 +15,48 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/constant"
 	pbmeeting "github.com/openimsdk/protocol/openmeeting/meeting"
-	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
-type fakePasswordUserClient struct {
-	pbuser.UserClient
-	sawVerify  bool
-	sawCurrent string
-	lastReq    *pbuser.UpdateUserPasswordReq
+type endMeetingRecorder struct {
+	pbmeeting.MeetingServiceClient
+	request *pbmeeting.EndMeetingReq
 }
 
-func (f *fakePasswordUserClient) UpdateUserPassword(ctx context.Context, req *pbuser.UpdateUserPasswordReq, _ ...grpc.CallOption) (*pbuser.UpdateUserPasswordResp, error) {
-	if vals, ok := ctx.Value("cohavora-verify-current-password").([]string); ok && len(vals) > 0 && vals[0] == "true" {
-		f.sawVerify = true
+func (r *endMeetingRecorder) EndMeeting(_ context.Context, req *pbmeeting.EndMeetingReq, _ ...grpc.CallOption) (*pbmeeting.EndMeetingResp, error) {
+	r.request = req
+	return &pbmeeting.EndMeetingResp{}, nil
+}
+
+func TestEndMeetingJSONPresence(t *testing.T) {
+	client := &endMeetingRecorder{}
+	router := gin.New()
+	api := NewMeetingApi(rpcclient.Meeting{Client: client})
+	router.POST("/meeting/end_meeting", api.EndMeeting)
+	for _, tc := range []struct {
+		body string
+		want *pbmeeting.MeetingEndType
+	}{
+		{`{"meetingID":"m"}`, nil},
+		{`{"meetingID":"m","endType":null}`, nil},
+		{`{"meetingID":"m","endType":99}`, nil},
+		{`{"meetingID":"m","endType":0}`, pbmeeting.MeetingEndType_CancelType.Enum()},
+		{`{"meetingID":"m","endType":1}`, pbmeeting.MeetingEndType_EndType.Enum()},
+	} {
+		client.request = nil
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/meeting/end_meeting", strings.NewReader(tc.body)))
+		var result struct {
+			ErrCode int `json:"errCode"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || (result.ErrCode == 0) != (tc.want != nil) {
+			t.Fatalf("unexpected response for %s: code=%d err=%v", tc.body, result.ErrCode, err)
+		}
+		if (client.request == nil) != (tc.want == nil) || (tc.want != nil && (client.request.EndType == nil || *client.request.EndType != *tc.want)) {
+			t.Fatalf("unexpected RPC for %s", tc.body)
+		}
 	}
-	if vals, ok := ctx.Value("cohavora-current-password-bin").([]string); ok && len(vals) > 0 {
-		f.sawCurrent = vals[0]
-	}
-	cp := *req
-	f.lastReq = &cp
-	return &pbuser.UpdateUserPasswordResp{}, nil
 }
 
 type fakePolicyMeetingClient struct {
@@ -86,25 +107,17 @@ func (f *fakePolicyMeetingClient) GetMeetings(_ context.Context, _ *pbmeeting.Ge
 	}, nil
 }
 
-func TestUserApi_UpdateUserPassword_ForwardsCurrentPasswordContext(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	fc := &fakePasswordUserClient{}
-	u := NewUserApi(fc)
-	r := gin.New()
-	r.POST("/user/update_user_password", func(c *gin.Context) {
-		c.Set(constant.OpUserID, "u_100")
-		c.Next()
-	}, u.UpdateUserPassword)
-
-	payload := []byte(`{"currentPassword":"旧密码123","password":"new1234"}`)
-	req := httptest.NewRequest(http.MethodPost, "/user/update_user_password", bytes.NewReader(payload))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK || !fc.sawVerify || fc.sawCurrent != "旧密码123" || fc.lastReq == nil || fc.lastReq.UserID != "u_100" {
-		t.Fatalf("unexpected UpdateUserPassword forwarding: status=%d verify=%v curr=%q req=%+v body=%s",
-			w.Code, fc.sawVerify, fc.sawCurrent, fc.lastReq, w.Body.String())
+func TestMissingSessionService(t *testing.T) {
+	api := NewUserApiWithSession(nil, nil, nil)
+	for _, handle := range []gin.HandlerFunc{api.UserLogin, api.UserLogout, api.ListUserSessions, api.UpdateUserPassword} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/", strings.NewReader("{}"))
+		handle(c)
+		var resp struct{ ErrCode int }
+		if json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp.ErrCode == 0 {
+			t.Fatal("missing session service accepted")
+		}
 	}
 }
 
@@ -232,5 +245,42 @@ func TestChangePasswordUsesSessionRPCBody(t *testing.T) {
 	NewUserApiWithSession(nil, f, nil).UpdateUserPassword(c)
 	if f.received.UserID != "u1" || f.received.CurrentPassword != "旧口令123" || f.received.Password != "newpass123" {
 		t.Fatal("incomplete password change request")
+	}
+}
+
+type updateWireRecorder struct {
+	pbmeeting.MeetingServiceClient
+	request *pbmeeting.UpdateMeetingRequest
+}
+
+func (r *updateWireRecorder) UpdateMeeting(_ context.Context, req *pbmeeting.UpdateMeetingRequest, _ ...grpc.CallOption) (*pbmeeting.UpdateMeetingResp, error) {
+	r.request = req
+	return &pbmeeting.UpdateMeetingResp{}, nil
+}
+
+func TestMeetingUpdateWrapperInteroperability(t *testing.T) {
+	client := &updateWireRecorder{}
+	api := NewMeetingApi(rpcclient.Meeting{Client: client})
+	router := gin.New()
+	router.POST("/meeting/update_meeting", api.UpdateMeeting)
+	for _, body := range []string{
+		`{"meetingID":"m","title":"test","lockMeeting":false,"meetingDuration":60,"future":1}`,
+		`{"meetingID":"m","title":{"value":"test"},"lockMeeting":{"value":false},"meetingDuration":{"value":"60"}}`,
+	} {
+		client.request = nil
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/meeting/update_meeting", strings.NewReader(body)))
+		req := client.request
+		if req == nil || req.MeetingID != "m" || req.Title.GetValue() != "test" || req.LockMeeting == nil ||
+			req.LockMeeting.GetValue() || req.MeetingDuration.GetValue() != 60 {
+			t.Fatal("lost explicit false or changed meeting fields")
+		}
+	}
+	// The previous reader knows only the canonical field, even during a dual-key transition.
+	payload, err := json.Marshal(&pbmeeting.GetMeetingResp{MeetingDetail: &pbmeeting.MeetingInfoSetting{}})
+	var old struct {
+		Detail *json.RawMessage `json:"meetingDetail"`
+	}
+	if err != nil || json.Unmarshal(payload, &old) != nil || old.Detail == nil {
+		t.Fatal("current meeting response no longer readable by canonical old reader")
 	}
 }

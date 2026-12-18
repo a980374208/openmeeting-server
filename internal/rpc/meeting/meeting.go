@@ -496,6 +496,14 @@ func (s *meetingServer) LeaveMeeting(ctx context.Context, req *pbmeeting.LeaveMe
 
 func (s *meetingServer) EndMeeting(ctx context.Context, req *pbmeeting.EndMeetingReq) (*pbmeeting.EndMeetingResp, error) {
 	resp := &pbmeeting.EndMeetingResp{}
+	// Presence must be checked before GetEndType: its zero value cancels a meeting.
+	if req == nil || req.EndType == nil {
+		return resp, errs.ErrArgs.WrapMsg("endType is required")
+	}
+	action := req.GetEndType()
+	if action != pbmeeting.MeetingEndType_EndType && action != pbmeeting.MeetingEndType_CancelType {
+		return resp, errs.ErrArgs.WrapMsg("unsupported endType")
+	}
 	userID, err := resolveAuthenticatedUserID(ctx, req.UserID)
 	if err != nil {
 		return resp, err
@@ -547,16 +555,14 @@ func (s *meetingServer) EndMeeting(ctx context.Context, req *pbmeeting.EndMeetin
 		}
 		s.clearParticipantSession(ctx, req.MeetingID, req.UserID)
 	}
-	if req.EndType == pbmeeting.MeetingEndType_EndType {
+	if action == pbmeeting.MeetingEndType_EndType {
 		if err := s.meetingStorageHandler.Update(ctx, req.MeetingID, updateData); err != nil {
 			return resp, err
 		}
-	} else if req.EndType == pbmeeting.MeetingEndType_CancelType {
+	} else {
 		if err := s.meetingStorageHandler.Delete(ctx, req.MeetingID); err != nil {
 			return resp, err
 		}
-	} else {
-		return resp, errs.ErrArgs.WrapMsg("not support for this end type", "type:", req.EndType)
 	}
 
 	return resp, nil
@@ -740,13 +746,16 @@ func (s *meetingServer) UpdateMeeting(ctx context.Context, req *pbmeeting.Update
 	if !validRepeatRequest(req.RepeatInfo) {
 		return resp, errs.ErrArgs.WrapMsg("invalid custom repeat rule")
 	}
-	updateData := s.getDBUpdateData(ctx, info, req)
+	updateData, err := s.getDBUpdateData(ctx, info, req)
+	if err != nil {
+		return resp, err
+	}
 
 	if len(*updateData) == 0 {
 		log.ZDebug(ctx, "no need to update meeting", "meeting id", req.MeetingID)
 		return resp, nil
 	}
-	log.ZDebug(ctx, "update data:", "updates", updateData)
+	log.ZDebug(ctx, "updating meeting", "fieldCount", len(*updateData))
 
 	if err := s.meetingStorageHandler.Update(ctx, req.MeetingID, *updateData); err != nil {
 		return resp, err

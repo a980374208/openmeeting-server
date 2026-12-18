@@ -11,9 +11,9 @@ import (
 	"github.com/gin-gonic/gin"
 	apiMw "github.com/openimsdk/openmeeting-server/internal/api/mw"
 	"github.com/openimsdk/openmeeting-server/pkg/callrpc"
+	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/protocol/constant"
-	pbuser "github.com/openimsdk/protocol/openmeeting/user"
 	"google.golang.org/grpc"
 )
 
@@ -46,12 +46,12 @@ func (f *fakePushCallClient) GetActiveIncomingCall(_ context.Context, req *callr
 func TestCallPushAndActiveCallRoutes_EnforceAuthAndOverwriteOpUserID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tok := token.New(1, "secret-push-api")
-	t1, err := tok.CreateToken("u-001")
+	t1, _, err := tok.CreateAccessToken(token.AccessClaims{UserID: "u-001", SessionID: "s"}, tok.Expires)
 	if err != nil {
 		t.Fatalf("CreateToken: %v", err)
 	}
 	userFake := &fakeUserClient{storedToken: t1}
-	mwApi := apiMw.New(userFake, tok)
+	mwApi := apiMw.NewWithSession(userFake, tok, nil, config.TokenConfig{})
 
 	callClient := &fakePushCallClient{
 		activeSession: &callrpc.CallSessionDTO{
@@ -139,6 +139,4 @@ func TestCallPushAndActiveCallRoutes_EnforceAuthAndOverwriteOpUserID(t *testing.
 		t.Fatalf("unexpected unregister result: status=%d req=%+v body=%s", wUnreg.Code, callClient.lastUnregisterReq, wUnreg.Body.String())
 	}
 
-	// Keep unused pbuser import satisfied if needed in test helpers
-	_ = (*pbuser.GetUserTokenResp)(nil)
 }

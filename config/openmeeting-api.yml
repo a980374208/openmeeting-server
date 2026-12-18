@@ -4,12 +4,10 @@ token:
   secret: "" # Configure a private signing secret of at least 32 bytes.
   previousSecrets: []
   accessExpireSeconds: 7200
-  legacyAccessExpireSeconds: 86400
   refreshExpireDays: 30
   maxSessionLifetimeDays: 180
   refreshGraceSeconds: 60
   accessVersionGraceSeconds: 30
-  allowLegacyToken: true
 api:
   # Listening IP; 0.0.0.0 means both internal and external IPs are listened to, default is recommended
   listenIP: 0.0.0.0

@@ -16,7 +16,6 @@ package cache
 
 import (
 	"context"
-	"time"
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 )
@@ -28,9 +27,5 @@ type User interface {
 	DelUsersInfo(userIDs ...string) User
 	DelUsersByAccount(accounts ...string) User
 	GetUserByAccount(ctx context.Context, account string) (*model.User, error)
-	CacheUserToken(ctx context.Context, userID, userToken string) error
-	CacheUserTokenWithTTL(ctx context.Context, userID, userToken string, ttl time.Duration) error
-	GetUserToken(ctx context.Context, userID string) (string, error)
-	ClearUserToken(ctx context.Context, userID string) error
 	GenerateUserID(ctx context.Context) (string, error)
 }

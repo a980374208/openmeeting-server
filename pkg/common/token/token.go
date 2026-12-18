@@ -152,19 +152,6 @@ func (t *Token) CreateAccessToken(in AccessClaims, ttl time.Duration) (string, i
 	return str, expMs, err
 }
 
-func (t *Token) CreateToken(UserID string) (string, error) {
-	str, _, err := t.CreateAccessToken(AccessClaims{UserID: UserID}, t.Expires)
-	return str, err
-}
-
-func (t *Token) GetToken(token string) (string, error) {
-	c, err := t.ParseAccessToken(token)
-	if err != nil {
-		return "", err
-	}
-	return c.UserID, nil
-}
-
 // GenerateRefreshToken produces a 256-bit cryptographically random opaque token
 // prefixed with "rt_" and returns both the raw token and its SHA-256 hex digest.
 func GenerateRefreshToken() (raw string, hashHex string, err error) {

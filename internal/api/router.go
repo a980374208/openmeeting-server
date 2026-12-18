@@ -67,7 +67,7 @@ func newGinRouter(disCov discovery.SvcDiscoveryRegistry, config *Config, extraMi
 		PreviousSecrets: tokCfg.PreviousSecrets,
 		Expires:         time.Duration(tokCfg.AccessExpireSeconds) * time.Second,
 	})
-	mwApi := apiMw.NewWithSession(userRpc, sessionRpc, userToken, rdb, tokCfg)
+	mwApi := apiMw.NewWithSession(sessionRpc, userToken, rdb, tokCfg)
 	refreshLimiter := apiMw.NewDualBucketLimiter(rdb, "refresh", 10, 600, time.Minute)
 	u := NewUserApiWithSession(userRpc, sessionRpc, refreshLimiter)
 	ct := NewContactApi(contactRpc)

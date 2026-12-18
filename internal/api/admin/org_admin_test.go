@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/openimsdk/openmeeting-server/pkg/common/securetools"
@@ -20,6 +19,8 @@ import (
 	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/common/token"
 	"github.com/openimsdk/tools/errs"
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 )
 
 type testOrgJournal struct{ p *orgWritePlan }
@@ -55,21 +56,6 @@ func (s *stubUserController) GetByAccount(_ context.Context, account string) (*m
 		}
 	}
 	return nil, errs.ErrRecordNotFound.WrapMsg("not found")
-}
-func (s *stubUserController) StoreToken(_ context.Context, userID, tok string) error {
-	s.storedUserToken[userID] = tok
-	return nil
-}
-func (s *stubUserController) StoreTokenWithTTL(_ context.Context, userID, tok string, _ time.Duration) error {
-	s.storedUserToken[userID] = tok
-	return nil
-}
-func (s *stubUserController) GetToken(_ context.Context, userID string) (string, error) {
-	return s.storedUserToken[userID], nil
-}
-func (s *stubUserController) ClearUserToken(_ context.Context, userID string) error {
-	delete(s.storedUserToken, userID)
-	return nil
 }
 func (s *stubUserController) GenerateUserID(_ context.Context) (string, error) {
 	return "u_gen_1", nil
@@ -178,8 +164,59 @@ func (s *stubContactDB) UpsertDepartment(_ context.Context, dept *model.OrgDepar
 	s.depts = append(s.depts, dept)
 	return nil
 }
-func (s *stubContactDB) EnsureDepartmentPath(_ context.Context, _ string) ([]*model.OrgDepartment, error) {
-	return nil, nil
+func (s *stubContactDB) EnsureDepartmentPath(ctx context.Context, slashPath string) ([]*model.OrgDepartment, error) {
+	rawSegments := strings.Split(strings.TrimSpace(slashPath), "/")
+	var segments []string
+	for _, seg := range rawSegments {
+		if trimmed := strings.TrimSpace(seg); trimmed != "" {
+			segments = append(segments, trimmed)
+		}
+	}
+	if len(segments) == 0 {
+		return nil, nil
+	}
+	if _, err := s.EnsureOrgCode(ctx); err != nil {
+		return nil, err
+	}
+	parentID := ""
+	ancestorPath := "/"
+	out := make([]*model.OrgDepartment, 0, len(segments))
+	for _, name := range segments {
+		var existing *model.OrgDepartment
+		for _, d := range s.depts {
+			if d.ParentID == parentID && d.Name == name {
+				existing = d
+				break
+			}
+		}
+		if existing != nil {
+			out = append(out, existing)
+			parentID = existing.DeptID
+			ancestorPath = ancestorPath + existing.DeptID + "/"
+			continue
+		}
+		code, err := s.AllocateDeptCode(ctx)
+		if err != nil {
+			return nil, err
+		}
+		deptID := fmt.Sprintf("dept_%s_%s", code, name)
+		dept := &model.OrgDepartment{
+			DeptID:       deptID,
+			DeptCode:     code,
+			ParentID:     parentID,
+			Name:         name,
+			AncestorPath: ancestorPath,
+			Version:      s.version + 1,
+			UpdatedAt:    1,
+		}
+		if err := s.UpsertDepartment(ctx, dept); err != nil {
+			return nil, err
+		}
+		out = append(out, dept)
+		parentID = deptID
+		ancestorPath = ancestorPath + deptID + "/"
+	}
+	return out, nil
 }
 func (s *stubContactDB) SetUserDepartments(_ context.Context, _ string, _ []string, _ bool) error {
 	return nil
@@ -265,6 +302,7 @@ func (s *stubContactDB) SetOrgMemberVisibility(_ context.Context, visibility str
 	s.memberVisibility = model.NormalizeOrgMemberVisibility(visibility)
 	return nil
 }
+func (s *stubContactDB) GetOrgCode(context.Context) (string, error) { return s.orgCode, nil }
 func (s *stubContactDB) EnsureOrgCode(_ context.Context) (string, error) {
 	if s.orgCode == "" {
 		s.orgCode = "O00001"
@@ -408,7 +446,7 @@ func TestCompactOrgSettingsCommit(t *testing.T) {
 	api := NewAdminApi(users, contacts, nil, nil, tokens, []string{founder.Account}, &testOrgJournal{})
 	router := gin.New()
 	registerAdminRoutes(router, api)
-	jwt, err := tokens.CreateToken(founder.UserID)
+	jwt, _, err := tokens.CreateAccessToken(token.AccessClaims{UserID: founder.UserID}, tokens.Expires)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +496,7 @@ func TestOrgWriteResumesAfterProfileFailure(t *testing.T) {
 	db := &stubContactDB{version: 5}
 	journal := &testOrgJournal{}
 	tokens := token.New(1, "test-secret")
-	jwt, err := tokens.CreateToken(founder.UserID)
+	jwt, _, err := tokens.CreateAccessToken(token.AccessClaims{UserID: founder.UserID}, tokens.Expires)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +603,7 @@ func TestOrgWriteSupersededDoesNotBrickRecovery(t *testing.T) {
 		t.Fatalf("superseded plan mutated state: empNo=%q vis=%q", founder.EmployeeNo, db.memberVisibility)
 	}
 
-	jwt, err := tokens.CreateToken(founder.UserID)
+	jwt, _, err := tokens.CreateAccessToken(token.AccessClaims{UserID: founder.UserID}, tokens.Expires)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +651,7 @@ func TestOrgPagesReadRecoversPendingWrite(t *testing.T) {
 	db := &stubContactDB{version: 5}
 	journal := &testOrgJournal{}
 	tokens := token.New(1, "test-secret")
-	jwt, err := tokens.CreateToken(founder.UserID)
+	jwt, _, err := tokens.CreateAccessToken(token.AccessClaims{UserID: founder.UserID}, tokens.Expires)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1049,4 +1087,95 @@ func TestImportKeepsDisabledAccount(t *testing.T) {
 	if users.users[u.UserID].Status != model.UserStatusDisabled {
 		t.Fatal("import reactivated disabled account")
 	}
+}
+
+func TestUpsertDepartmentInitializesOrgCodeAndOverviewSnapshot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("empty_db_upsert_department_assigns_org_code", func(mt *mtest.T) {
+		founder := makeSeededUser("founder", "founder", "Founder", "pass123")
+		users := &stubUserController{users: map[string]*model.User{founder.UserID: founder}}
+		contacts := &stubContactDB{}
+		tokens := token.New(1, "admin-test-secret")
+		api := NewAdminApi(users, contacts, nil, nil, tokens, []string{founder.Account}, &testOrgJournal{})
+		api.orgReader = newOrgPageReader(mt.DB)
+
+		r := gin.New()
+		registerAdminRoutes(r, api)
+
+		jwt, _, err := tokens.CreateAccessToken(token.AccessClaims{UserID: founder.UserID}, tokens.Expires)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Call POST /admin/org/upsert_department on an empty database (no orgCode yet).
+		upsertReq := httptest.NewRequest(http.MethodPost, "/admin/org/upsert_department", strings.NewReader(`{"path":"研发中心/基础平台组","sortOrder":1}`))
+		upsertReq.Header.Set("Content-Type", "application/json")
+		upsertReq.Header.Set("token", jwt)
+		upsertRec := httptest.NewRecorder()
+		r.ServeHTTP(upsertRec, upsertReq)
+		if upsertRec.Code != http.StatusOK {
+			t.Fatalf("POST /admin/org/upsert_department failed HTTP %d: %s", upsertRec.Code, upsertRec.Body.String())
+		}
+		var upsertResp struct {
+			ErrCode int `json:"errCode"`
+			Data    struct {
+				Departments []model.OrgDepartment `json:"departments"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(upsertRec.Body.Bytes(), &upsertResp); err != nil || upsertResp.ErrCode != 0 || len(upsertResp.Data.Departments) != 2 {
+			t.Fatalf("unexpected upsert response: err=%v body=%s", err, upsertRec.Body.String())
+		}
+
+		// 2. Verify GET /admin/org/snapshot returns non-empty orgCode (O00001+) and created departments.
+		snapReq := httptest.NewRequest(http.MethodGet, "/admin/org/snapshot", nil)
+		snapReq.Header.Set("token", jwt)
+		snapRec := httptest.NewRecorder()
+		r.ServeHTTP(snapRec, snapReq)
+		if snapRec.Code != http.StatusOK {
+			t.Fatalf("GET /admin/org/snapshot failed HTTP %d: %s", snapRec.Code, snapRec.Body.String())
+		}
+		var snapResp struct {
+			ErrCode int `json:"errCode"`
+			Data    struct {
+				OrgCode     string           `json:"orgCode"`
+				Departments []orgDeptPayload `json:"departments"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(snapRec.Body.Bytes(), &snapResp); err != nil || snapResp.ErrCode != 0 {
+			t.Fatalf("unexpected snapshot response: err=%v body=%s", err, snapRec.Body.String())
+		}
+		if !strings.HasPrefix(snapResp.Data.OrgCode, "O00001") || len(snapResp.Data.Departments) != 2 {
+			t.Fatalf("expected non-empty O00001 orgCode and 2 depts in snapshot, got %+v", snapResp.Data)
+		}
+
+		// 3. Verify GET /admin/org/overview returns the same non-empty orgCode (O00001+) and departments.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, mt.DB.Name()+".user_department_member", mtest.FirstBatch, bson.D{}),
+			mtest.CreateCursorResponse(0, mt.DB.Name()+".user", mtest.FirstBatch, bson.D{{Key: "n", Value: int64(1)}}),
+			mtest.CreateSuccessResponse(bson.E{Key: "values", Value: bson.A{}}),
+			mtest.CreateCursorResponse(0, mt.DB.Name()+".user", mtest.FirstBatch, bson.D{{Key: "n", Value: int64(0)}}),
+			mtest.CreateCursorResponse(0, mt.DB.Name()+".org_employee_record", mtest.FirstBatch, bson.D{{Key: "n", Value: int64(0)}}),
+		)
+		overReq := httptest.NewRequest(http.MethodGet, "/admin/org/overview", nil)
+		overReq.Header.Set("token", jwt)
+		overRec := httptest.NewRecorder()
+		r.ServeHTTP(overRec, overReq)
+		if overRec.Code != http.StatusOK {
+			t.Fatalf("GET /admin/org/overview failed HTTP %d: %s", overRec.Code, overRec.Body.String())
+		}
+		var overResp struct {
+			ErrCode int `json:"errCode"`
+			Data    struct {
+				OrgCode     string           `json:"orgCode"`
+				Departments []orgDeptPayload `json:"departments"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(overRec.Body.Bytes(), &overResp); err != nil || overResp.ErrCode != 0 {
+			t.Fatalf("unexpected overview response: err=%v body=%s", err, overRec.Body.String())
+		}
+		if !strings.HasPrefix(overResp.Data.OrgCode, "O00001") || len(overResp.Data.Departments) != 2 {
+			t.Fatalf("expected non-empty O00001 orgCode and 2 depts in overview, got %+v", overResp.Data)
+		}
+	})
 }

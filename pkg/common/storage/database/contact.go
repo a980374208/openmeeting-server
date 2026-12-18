@@ -28,6 +28,7 @@ type Contact interface {
 	SetCrossDepartmentProfileDetails(ctx context.Context, show bool) error
 	GetOrgMemberVisibility(ctx context.Context) (string, error)
 	SetOrgMemberVisibility(ctx context.Context, visibility string) error
+	GetOrgCode(ctx context.Context) (string, error)
 	EnsureOrgCode(ctx context.Context) (string, error)
 	AllocateDeptCode(ctx context.Context) (string, error)
 	AllocateEmployeeNo(ctx context.Context) (string, error)

@@ -42,10 +42,6 @@ func (s *userServer) accessTTL() time.Duration {
 	return time.Duration(s.effectiveTokenConfig().AccessExpireSeconds) * time.Second
 }
 
-func (s *userServer) legacyAccessTTL() time.Duration {
-	return time.Duration(s.effectiveTokenConfig().LegacyAccessExpireSeconds) * time.Second
-}
-
 func (s *userServer) refreshTTL() time.Duration {
 	return time.Duration(s.effectiveTokenConfig().RefreshExpireDays) * 24 * time.Hour
 }
@@ -86,9 +82,6 @@ func (s *userServer) tombstoneTTL() time.Duration {
 
 func (s *userServer) maxActiveForGroup(group string) int {
 	cfg := s.effectiveTokenConfig()
-	if group == model.PlatformGroupLegacy {
-		return 1
-	}
 	if v, ok := cfg.MaxActiveSessions[group]; ok && v > 0 {
 		return v
 	}
@@ -107,10 +100,6 @@ func sessionsToDTOsWithOnline(sessions []*model.UserSession, currentSessionID st
 		isCurrent := currentSessionID != "" && sess.SessionID == currentSessionID
 		_, wsOnline := onlineIDs[sess.SessionID]
 		isOnline := isCurrent || (assumedOnlineSessionID != "" && sess.SessionID == assumedOnlineSessionID) || wsOnline
-		// Hide offline non-current legacy/script tokens from signed-in device lists.
-		if (sess.PlatformGroup == model.PlatformGroupLegacy || sess.LegacySingleToken) && !isCurrent && !isOnline {
-			continue
-		}
 		out = append(out, sessionrpc.SessionDTO{
 			SessionID:      sess.SessionID,
 			DeviceID:       sess.DeviceID,
@@ -271,9 +260,6 @@ func (s *userServer) revokeAllUserSessionsAndNotify(
 			_ = s.sessionStore.SyncUserEpochCache(ctx, userID, epoch, status, 24*time.Hour)
 		}
 	}
-	if s.userStorageHandler != nil {
-		_ = s.userStorageHandler.ClearUserToken(ctx, userID)
-	}
 
 	kicked := 0
 	if s.sessionStore != nil {
@@ -298,6 +284,12 @@ func (s *userServer) LoginWithSession(ctx context.Context, req *sessionrpc.Login
 	if req == nil || strings.TrimSpace(req.Account) == "" || req.Password == "" {
 		return nil, errs.ErrArgs.WrapMsg("account and password are required")
 	}
+	if strings.TrimSpace(req.DeviceID) == "" {
+		return nil, errs.ErrArgs.WrapMsg("deviceID required")
+	}
+	if s.sessionStore == nil {
+		return nil, servererrs.ErrInternalServer.WrapMsg("session store unavailable")
+	}
 	user, err := s.userStorageHandler.GetByAccount(ctx, strings.TrimSpace(req.Account))
 	if err != nil {
 		return nil, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account")
@@ -308,52 +300,18 @@ func (s *userServer) LoginWithSession(ctx context.Context, req *sessionrpc.Login
 	if !securetools.CheckPassword(req.Password, user.Password, user.SaltValue) {
 		return nil, servererrs.ErrUserPasswordError.WrapMsg("wrong password or user account")
 	}
-	if securetools.IsLegacyHash(user.Password) && len(req.Password) <= 72 {
-		newHash, err := securetools.HashPassword(req.Password)
-		if err != nil {
-			return nil, err
-		}
-		if uErr := s.userStorageHandler.UpdateProfile(ctx, user.UserID, user.Account, map[string]any{
-			"password":   newHash,
-			"salt_value": "",
-		}); uErr != nil {
-			log.ZWarn(ctx, "silent legacy password upgrade failed", uErr, "userID", user.UserID)
-		}
-	}
-
 	deviceID := strings.TrimSpace(req.DeviceID)
-	isLegacyClient := deviceID == ""
 	platform, platformGroup := model.NormalizePlatformAndGroup(req.Platform)
-	if isLegacyClient {
-		// Preserve explicit desktop/mobile/web platform grouping so clients missing
-		// deviceID still obey same-group mutual exclusion.
-		if platformGroup == model.PlatformGroupLegacy {
-			platform = model.PlatformLegacy
-		}
-		deviceID = "legacy_" + uuid.NewString()[:8]
-	}
-
 	now := time.Now()
 	nowMs := now.UnixMilli()
 	accessTTL := s.accessTTL()
-	if isLegacyClient {
-		accessTTL = s.legacyAccessTTL()
-	}
-
 	sessionID := "sess_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	var rawRT, rtHash string
-	var rtExpiresAtMs, maxExpiresAtMs int64
-	if !isLegacyClient {
-		rawRT, rtHash, err = token.GenerateRefreshToken()
-		if err != nil {
-			return nil, err
-		}
-		rtExpiresAtMs = now.Add(s.refreshTTL()).UnixMilli()
-		maxExpiresAtMs = now.Add(s.maxSessionLifetime()).UnixMilli()
-	} else {
-		rtExpiresAtMs = now.Add(accessTTL).UnixMilli()
-		maxExpiresAtMs = rtExpiresAtMs
+	rawRT, rtHash, err := token.GenerateRefreshToken()
+	if err != nil {
+		return nil, err
 	}
+	rtExpiresAtMs := now.Add(s.refreshTTL()).UnixMilli()
+	maxExpiresAtMs := now.Add(s.maxSessionLifetime()).UnixMilli()
 
 	claims := token.AccessClaims{
 		UserID:        user.UserID,
@@ -372,66 +330,60 @@ func (s *userServer) LoginWithSession(ctx context.Context, req *sessionrpc.Login
 
 	// Enforce mutual-exclusion within same platform_group and same device_id before inserting.
 	var toKick []*model.UserSession
-	if s.sessionStore != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		unlock, err := s.acquireSessionLock(ctx, "login:"+user.UserID+":"+platformGroup)
-		if err != nil {
-			return nil, err
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	unlock, err := s.acquireSessionLock(ctx, "login:"+user.UserID+":"+platformGroup)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	groupSessions, err := s.sessionStore.ListActiveByUserAndGroup(ctx, user.UserID, platformGroup)
+	if err != nil {
+		return nil, err
+	}
+	remaining := make([]*model.UserSession, 0, len(groupSessions))
+	for _, gs := range groupSessions {
+		if gs.DeviceID == deviceID {
+			toKick = append(toKick, gs)
+		} else {
+			remaining = append(remaining, gs)
 		}
-		defer unlock()
-		groupSessions, err := s.sessionStore.ListActiveByUserAndGroup(ctx, user.UserID, platformGroup)
-		if err != nil {
-			return nil, err
-		}
-		remaining := make([]*model.UserSession, 0, len(groupSessions))
-		for _, gs := range groupSessions {
-			if !isLegacyClient && gs.DeviceID == deviceID {
-				toKick = append(toKick, gs)
-			} else {
-				remaining = append(remaining, gs)
-			}
-		}
-		quota := s.maxActiveForGroup(platformGroup)
-		if quota <= 0 {
-			quota = 1
-		}
-		for len(remaining) >= quota {
-			toKick = append(toKick, remaining[0])
-			remaining = remaining[1:]
-		}
+	}
+	quota := s.maxActiveForGroup(platformGroup)
+	if quota <= 0 {
+		quota = 1
+	}
+	for len(remaining) >= quota {
+		toKick = append(toKick, remaining[0])
+		remaining = remaining[1:]
 	}
 
 	newSess := &model.UserSession{
-		SessionID:         sessionID,
-		UserID:            user.UserID,
-		DeviceID:          deviceID,
-		DeviceName:        strings.TrimSpace(req.DeviceName),
-		AppVersion:        strings.TrimSpace(req.AppVersion),
-		Platform:          platform,
-		PlatformGroup:     platformGroup,
-		RefreshTokenHash:  rtHash,
-		TokenVersion:      1,
-		CurrentVerAcked:   true,
-		UserAuthEpoch:     user.AuthEpoch,
-		AccessJTI:         jti,
-		LegacySingleToken: isLegacyClient,
-		Status:            model.SessionStatusActive,
-		CreatedAtMs:       nowMs,
-		LastActiveAtMs:    nowMs,
-		LastIP:            strings.TrimSpace(req.ClientIP),
-		MaxExpiresAtMs:    maxExpiresAtMs,
-		ExpiresAtMs:       rtExpiresAtMs,
-		ExpireAt:          time.UnixMilli(rtExpiresAtMs),
+		SessionID:        sessionID,
+		UserID:           user.UserID,
+		DeviceID:         deviceID,
+		DeviceName:       strings.TrimSpace(req.DeviceName),
+		AppVersion:       strings.TrimSpace(req.AppVersion),
+		Platform:         platform,
+		PlatformGroup:    platformGroup,
+		RefreshTokenHash: rtHash,
+		TokenVersion:     1,
+		CurrentVerAcked:  true,
+		UserAuthEpoch:    user.AuthEpoch,
+		AccessJTI:        jti,
+		Status:           model.SessionStatusActive,
+		CreatedAtMs:      nowMs,
+		LastActiveAtMs:   nowMs,
+		LastIP:           strings.TrimSpace(req.ClientIP),
+		MaxExpiresAtMs:   maxExpiresAtMs,
+		ExpiresAtMs:      rtExpiresAtMs,
+		ExpireAt:         time.UnixMilli(rtExpiresAtMs),
 	}
 
-	if s.sessionStore != nil {
-		if err := s.sessionStore.Create(ctx, newSess, s.sessionCacheTTL(newSess)); err != nil {
-			return nil, err
-		}
-		_ = s.sessionStore.SyncUserEpochCache(ctx, user.UserID, user.AuthEpoch, user.Status, 24*time.Hour)
+	if err := s.sessionStore.Create(ctx, newSess, s.sessionCacheTTL(newSess)); err != nil {
+		return nil, err
 	}
+	_ = s.sessionStore.SyncUserEpochCache(ctx, user.UserID, user.AuthEpoch, user.Status, 24*time.Hour)
 	// Revoke superseded same-group sessions cleanly and keep cross-platform sessions intact.
 	if len(toKick) > 0 {
 		if err := s.revokeSessionSliceAndNotify(
@@ -447,21 +399,9 @@ func (s *userServer) LoginWithSession(ctx context.Context, req *sessionrpc.Login
 			return nil, errors.Join(err, cleanupErr)
 		}
 	}
-	if isLegacyClient {
-		if err := s.userStorageHandler.StoreTokenWithTTL(ctx, user.UserID, accessTok, accessTTL); err != nil {
-			return nil, err
-		}
-	}
-
-	if len(toKick) == 0 && isLegacyClient && s.eventHub != nil {
-		_ = s.eventHub.PublishSessionKicked(ctx, user.UserID, model.RevokeReasonDuplicatedLogin, accessTok)
-	}
-
 	var activeDTOs []sessionrpc.SessionDTO
-	if s.sessionStore != nil {
-		if active, aErr := s.sessionStore.ListActiveByUserID(ctx, user.UserID); aErr == nil {
-			activeDTOs = s.buildSessionDTOs(ctx, user.UserID, active, sessionID, sessionID)
-		}
+	if active, aErr := s.sessionStore.ListActiveByUserID(ctx, user.UserID); aErr == nil {
+		activeDTOs = s.buildSessionDTOs(ctx, user.UserID, active, sessionID, sessionID)
 	}
 	if len(activeDTOs) > 1 || len(toKick) > 0 {
 		s.publishDevicesChangedWithOnline(ctx, user.UserID, "login", platform, strings.TrimSpace(req.DeviceName), sessionID)
@@ -469,7 +409,6 @@ func (s *userServer) LoginWithSession(ctx context.Context, req *sessionrpc.Login
 
 	return &sessionrpc.LoginWithSessionResp{
 		UserID:                  user.UserID,
-		Token:                   accessTok,
 		AccessToken:             accessTok,
 		RefreshToken:            rawRT,
 		SessionID:               sessionID,
@@ -560,8 +499,11 @@ func (s *userServer) rotateWithLock(
 	if sess.Status != model.SessionStatusActive {
 		return nil, controller.MapRevokeReasonErr(sess.RevokedReason)
 	}
+	if model.IsRetiredLegacySession(sess.DeviceID, sess.Platform, sess.PlatformGroup, sess.LegacySingleToken) {
+		return nil, servererrs.ErrSessionRevoked.WrapMsg("legacy session retired")
+	}
 	nowMs := time.Now().UnixMilli()
-	if nowMs > sess.ExpiresAtMs {
+	if sess.ExpiresAtMs <= 0 || nowMs >= sess.ExpiresAtMs {
 		return nil, servererrs.ErrRefreshTokenExpired.WrapMsg("refresh token expired")
 	}
 	if sess.DeviceID != reqDeviceID || sess.Platform != reqPlatform {
@@ -595,7 +537,6 @@ func (s *userServer) rotateWithLock(
 		if nowMs <= sess.GraceUntilMs {
 			if grace, gErr := s.sessionStore.LoadRefreshGrace(ctx, expectedCurHash); gErr == nil && grace != nil && grace.SessionID == sess.SessionID && grace.TokenVersion == sess.TokenVersion {
 				return &sessionrpc.RefreshTokenResp{
-					Token:                   grace.AccessToken,
 					AccessToken:             grace.AccessToken,
 					RefreshToken:            grace.RefreshToken,
 					SessionID:               grace.SessionID,
@@ -673,7 +614,6 @@ func (s *userServer) rotateWithLock(
 	}, graceDuration)
 
 	return &sessionrpc.RefreshTokenResp{
-		Token:                   accessTok,
 		AccessToken:             accessTok,
 		RefreshToken:            rawNewRT,
 		SessionID:               updated.SessionID,
@@ -685,6 +625,10 @@ func (s *userServer) rotateWithLock(
 }
 
 func (s *userServer) ValidateAccessToken(ctx context.Context, req *sessionrpc.ValidateAccessTokenReq) (*sessionrpc.ValidateAccessTokenResp, error) {
+	return s.validateAccessTokenAt(ctx, req, time.Now().UnixMilli())
+}
+
+func (s *userServer) validateAccessTokenAt(ctx context.Context, req *sessionrpc.ValidateAccessTokenReq, nowMs int64) (*sessionrpc.ValidateAccessTokenResp, error) {
 	if req == nil || strings.TrimSpace(req.Token) == "" {
 		return nil, errs.ErrArgs.WrapMsg("token is empty")
 	}
@@ -704,36 +648,12 @@ func (s *userServer) ValidateAccessToken(ctx context.Context, req *sessionrpc.Va
 		return nil, servererrs.ErrAccountDisabled.WrapMsg("account is disabled")
 	}
 
-	// Legacy token (without session_id) fallback path.
-	if claims.SessionID == "" {
-		if u.AuthEpoch > claims.AuthEpoch {
-			return nil, servererrs.ErrPasswordChanged.WrapMsg("credentials expired")
-		}
-		userToken, gErr := s.userStorageHandler.GetToken(ctx, claims.UserID)
-		if gErr != nil {
-			return nil, servererrs.ErrUserTokenNotFoundErr.WrapMsg("get user token failed")
-		}
-		if userToken == constant.KickOffMeetingMsg {
-			return nil, servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting, please login again")
-		}
-		if req.Token != userToken {
-			return nil, servererrs.ErrKickOffMeeting.WrapMsg("kick off meeting for login duplicated, please login again")
-		}
-		return &sessionrpc.ValidateAccessTokenResp{UserID: claims.UserID, AuthEpoch: u.AuthEpoch}, nil
+	if strings.TrimSpace(claims.SessionID) == "" {
+		return nil, errs.ErrTokenInvalid.WrapMsg("sessionID required")
 	}
-
 	if s.sessionStore == nil {
-		return &sessionrpc.ValidateAccessTokenResp{
-			UserID:        claims.UserID,
-			SessionID:     claims.SessionID,
-			DeviceID:      claims.DeviceID,
-			Platform:      claims.Platform,
-			PlatformGroup: claims.PlatformGroup,
-			TokenVersion:  claims.TokenVersion,
-			AuthEpoch:     claims.AuthEpoch,
-		}, nil
+		return nil, servererrs.ErrInternalServer.WrapMsg("session store unavailable")
 	}
-
 	sess, err := s.sessionStore.TakeBySessionID(ctx, claims.SessionID)
 	if err != nil || sess == nil {
 		return nil, errs.ErrTokenInvalid.WrapMsg("session not found")
@@ -745,11 +665,13 @@ func (s *userServer) ValidateAccessToken(ctx context.Context, req *sessionrpc.Va
 		_ = s.sessionStore.SyncSessionCache(ctx, sess, s.tombstoneTTL(), 0)
 		return nil, controller.MapRevokeReasonErr(sess.RevokedReason)
 	}
+	if model.IsRetiredLegacySession(sess.DeviceID, sess.Platform, sess.PlatformGroup, sess.LegacySingleToken) {
+		return nil, servererrs.ErrSessionRevoked.WrapMsg("legacy session retired")
+	}
 	if u.AuthEpoch != sess.UserAuthEpoch || claims.AuthEpoch != u.AuthEpoch {
 		return nil, servererrs.ErrPasswordChanged.WrapMsg("credentials expired due to password or security change")
 	}
-	nowMs := time.Now().UnixMilli()
-	if nowMs > sess.ExpiresAtMs {
+	if sess.ExpiresAtMs <= 0 || nowMs >= sess.ExpiresAtMs {
 		return nil, servererrs.ErrRefreshTokenExpired.WrapMsg("session expired")
 	}
 
@@ -761,6 +683,7 @@ func (s *userServer) ValidateAccessToken(ctx context.Context, req *sessionrpc.Va
 				DeviceID:            sess.DeviceID,
 				Platform:            sess.Platform,
 				PlatformGroup:       sess.PlatformGroup,
+				LegacySingleToken:   sess.LegacySingleToken,
 				TokenVersion:        sess.TokenVersion,
 				CurrentVerAcked:     true,
 				AuthEpoch:           sess.UserAuthEpoch,
@@ -804,9 +727,11 @@ func (s *userServer) LogoutSession(ctx context.Context, req *sessionrpc.LogoutSe
 	if sid == "" {
 		sid = extractMetadataValue(ctx, MetaSessionID)
 	}
-	if sid == "" || s.sessionStore == nil {
-		s.revokeAllUserSessionsAndNotify(ctx, targetUserID, "", model.RevokeReasonLogout, false)
-		return &sessionrpc.LogoutSessionResp{Revoked: true}, nil
+	if s.sessionStore == nil {
+		return nil, servererrs.ErrInternalServer.WrapMsg("session store unavailable")
+	}
+	if sid == "" {
+		return nil, errs.ErrArgs.WrapMsg("session required")
 	}
 	sess, err := s.sessionStore.TakeBySessionID(ctx, sid)
 	if err != nil && !errors.Is(err, errs.ErrRecordNotFound) {
@@ -835,7 +760,7 @@ func (s *userServer) ListUserSessions(ctx context.Context, req *sessionrpc.ListU
 		return nil, errs.ErrArgs.WrapMsg("userID is required")
 	}
 	if s.sessionStore == nil {
-		return &sessionrpc.ListUserSessionsResp{Sessions: []sessionrpc.SessionDTO{}}, nil
+		return nil, servererrs.ErrInternalServer.WrapMsg("session store unavailable")
 	}
 	curSid := strings.TrimSpace(req.CurrentSessionID)
 	if curSid == "" {
@@ -855,7 +780,7 @@ func (s *userServer) RevokeSession(ctx context.Context, req *sessionrpc.RevokeSe
 		return nil, errs.ErrArgs.WrapMsg("sessionID is required")
 	}
 	if s.sessionStore == nil {
-		return &sessionrpc.RevokeSessionResp{Revoked: false}, nil
+		return nil, servererrs.ErrInternalServer.WrapMsg("session store unavailable")
 	}
 	targetUserID, err := resolveAuthenticatedUser(ctx, req.UserID)
 	if err != nil {
@@ -875,7 +800,7 @@ func (s *userServer) RevokeSession(ctx context.Context, req *sessionrpc.RevokeSe
 	if sess.Status == model.SessionStatusActive {
 		s.revokeSessionSliceAndNotify(
 			ctx, sess.UserID, []*model.UserSession{sess},
-			reason, strings.TrimSpace(req.CurrentSessionID),
+			reason, "",
 			constant.KickOffLogout, pbmeeting.KickOffReason_Logout,
 		)
 		s.publishDevicesChanged(ctx, sess.UserID, "revoked", sess.Platform, sess.DeviceName)
@@ -935,6 +860,7 @@ func (s *userServer) AckSessionVersion(ctx context.Context, req *sessionrpc.AckS
 		DeviceID:            sess.DeviceID,
 		Platform:            sess.Platform,
 		PlatformGroup:       sess.PlatformGroup,
+		LegacySingleToken:   sess.LegacySingleToken,
 		TokenVersion:        sess.TokenVersion,
 		CurrentVerAcked:     true,
 		AuthEpoch:           sess.UserAuthEpoch,

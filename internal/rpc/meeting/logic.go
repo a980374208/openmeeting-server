@@ -96,25 +96,24 @@ func (s *meetingServer) setParticipantPersonalSetting(ctx context.Context, metaD
 	if !found {
 		personalData = s.generateDefaultPersonalData(req.UserID)
 	}
+	if personalData.LimitSetting == nil {
+		personalData.LimitSetting = &pbmeeting.PersonalMeetingSetting{}
+	}
 	if req.CameraOnEntry != nil {
 		personalData.LimitSetting.CameraOnEntry = req.CameraOnEntry.Value
 	}
 	if req.MicrophoneOnEntry != nil {
 		personalData.LimitSetting.MicrophoneOnEntry = req.MicrophoneOnEntry.Value
 	}
-	var (
-		cameraOn     = false
-		microphoneOn = false
-	)
-	if cameraOn = s.checkUserEnableCamera(metaData.Detail.Setting, personalData); !cameraOn {
-		// no need to care the scene that turning on the camera
+	// Only enforce explicit restrictions and room policy on the selected track.
+	// A request to enable capture needs local consent. PersonalSetting contains
+	// join defaults, which may differ from the participant's live media state.
+	if req.CameraOnEntry != nil && (!req.CameraOnEntry.Value || !metaData.GetDetail().GetSetting().GetCanParticipantsEnableCamera()) {
 		if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, video, true); err != nil && !errs.ErrRecordNotFound.Is(err) {
 			return errs.WrapMsg(err, "toggle camera stream failed")
 		}
 	}
-
-	if microphoneOn = s.checkUserEnableMicrophone(metaData.Detail.Setting, personalData); !microphoneOn {
-		// no need to care the scene that turning on the microphone
+	if req.MicrophoneOnEntry != nil && (!req.MicrophoneOnEntry.Value || !metaData.GetDetail().GetSetting().GetCanParticipantsUnmuteMicrophone()) {
 		if err := s.meetingRtc.ToggleMimeStream(ctx, req.MeetingID, req.UserID, audio, true); err != nil && !errs.ErrRecordNotFound.Is(err) {
 			return errs.WrapMsg(err, "toggle microphone stream failed")
 		}

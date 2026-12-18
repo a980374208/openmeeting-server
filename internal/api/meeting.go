@@ -133,7 +133,16 @@ func (m *MeetingApi) LeaveMeeting(c *gin.Context) {
 }
 
 func (m *MeetingApi) EndMeeting(c *gin.Context) {
-	a2r.Call(meeting.MeetingServiceClient.EndMeeting, m.Client, c)
+	a2r.Call(meeting.MeetingServiceClient.EndMeeting, m.Client, c,
+		&a2r.Option[meeting.EndMeetingReq, meeting.EndMeetingResp]{
+			// Do not forward an ambiguous cancellation to an older meeting RPC.
+			BindAfter: func(req *meeting.EndMeetingReq) error {
+				if req.EndType == nil || (*req.EndType != meeting.MeetingEndType_CancelType && *req.EndType != meeting.MeetingEndType_EndType) {
+					return errs.ErrArgs.WrapMsg("explicit supported endType is required")
+				}
+				return nil
+			},
+		})
 }
 
 func (m *MeetingApi) GetMeetings(c *gin.Context) {

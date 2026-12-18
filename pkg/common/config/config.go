@@ -56,12 +56,10 @@ type TokenConfig struct {
 	PreviousSecrets           []string       `mapstructure:"previousSecrets"`
 	Expires                   int            `mapstructure:"expire"`
 	AccessExpireSeconds       int            `mapstructure:"accessExpireSeconds"`
-	LegacyAccessExpireSeconds int            `mapstructure:"legacyAccessExpireSeconds"`
 	RefreshExpireDays         int            `mapstructure:"refreshExpireDays"`
 	MaxSessionLifetimeDays    int            `mapstructure:"maxSessionLifetimeDays"`
 	RefreshGraceSeconds       int            `mapstructure:"refreshGraceSeconds"`
 	AccessVersionGraceSeconds int            `mapstructure:"accessVersionGraceSeconds"`
-	AllowLegacyToken          *bool          `mapstructure:"allowLegacyToken"`
 	MaxActiveSessions         map[string]int `mapstructure:"maxActiveSessions"`
 }
 
@@ -85,13 +83,6 @@ func (t TokenConfig) Normalized(fallbackSecret string, fallbackExpireDays int) T
 	if out.AccessExpireSeconds <= 0 {
 		out.AccessExpireSeconds = 7200
 	}
-	if out.LegacyAccessExpireSeconds <= 0 {
-		if out.Expires > 0 {
-			out.LegacyAccessExpireSeconds = out.Expires * 86400
-		} else {
-			out.LegacyAccessExpireSeconds = 86400
-		}
-	}
 	if out.RefreshExpireDays <= 0 {
 		out.RefreshExpireDays = 30
 	}
@@ -103,10 +94,6 @@ func (t TokenConfig) Normalized(fallbackSecret string, fallbackExpireDays int) T
 	}
 	if out.AccessVersionGraceSeconds <= 0 {
 		out.AccessVersionGraceSeconds = 30
-	}
-	if out.AllowLegacyToken == nil {
-		v := true
-		out.AllowLegacyToken = &v
 	}
 	if len(out.MaxActiveSessions) == 0 {
 		out.MaxActiveSessions = map[string]int{
@@ -210,6 +197,7 @@ type PushConfig struct {
 }
 
 type RTC struct {
+	SignalVersions         []string `mapstructure:"signalVersions"`
 	SignalListen           string   `mapstructure:"signalListen"`
 	URL                    []string `mapstructure:"url"`
 	ApiKey                 string   `mapstructure:"apiKey"`

@@ -10,6 +10,7 @@ import (
 
 	"github.com/openimsdk/openmeeting-server/pkg/common/config"
 	"github.com/openimsdk/openmeeting-server/pkg/common/servererrs"
+	"github.com/openimsdk/openmeeting-server/pkg/common/storage/model"
 	"github.com/openimsdk/openmeeting-server/pkg/events"
 	"github.com/openimsdk/openmeeting-server/pkg/sessionrpc"
 	"github.com/openimsdk/protocol/constant"
@@ -18,23 +19,23 @@ import (
 	"google.golang.org/grpc"
 )
 
-func TestDeliverToUserSanitizesSessionKickedAndRespectsKeepToken(t *testing.T) {
+func TestDeliverToUserSanitizesSessionKickedAndRespectsKeepSessionID(t *testing.T) {
 	gw := &Gateway{
 		gatewayID: "gw_test",
 		conns:     make(map[string]map[string]*clientConn),
 		watchers:  make(map[string]map[*clientConn]struct{}),
 	}
 	oldConn := &clientConn{
-		id:      "conn_old",
-		userID:  "u1",
-		token:   "old-jwt-token",
-		sendCh:  make(chan []byte, 4),
-		closeCh: make(chan struct{}),
+		id:        "conn_old",
+		userID:    "u1",
+		sessionID: "old",
+		sendCh:    make(chan []byte, 4),
+		closeCh:   make(chan struct{}),
 	}
 	newConn := &clientConn{
-		id:      "conn_new",
-		userID:  "u1",
-		token:   "new-jwt-secret-token",
+		id:        "conn_new",
+		userID:    "u1",
+		sessionID: "new", token: "new-jwt-secret-token",
 		sendCh:  make(chan []byte, 4),
 		closeCh: make(chan struct{}),
 	}
@@ -44,8 +45,8 @@ func TestDeliverToUserSanitizesSessionKickedAndRespectsKeepToken(t *testing.T) {
 	}
 
 	payload, _ := json.Marshal(events.SessionKickedPayload{
-		Reason:    "duplicated_login",
-		KeepToken: newConn.token,
+		Reason:        "duplicated_login",
+		KeepSessionID: newConn.sessionID,
 	})
 	rawEnv, _ := json.Marshal(events.Envelope{
 		Type:        events.TypeSessionKicked,
@@ -176,10 +177,7 @@ func TestMultiPlatformCoexistenceAndTargetedSessionKick(t *testing.T) {
 	}
 
 	// Legacy login KeepToken must NOT kick named modern sessions.
-	legacyPayload, _ := json.Marshal(events.SessionKickedPayload{
-		Reason:    "duplicated_login",
-		KeepToken: "legacy_only_tok",
-	})
+	legacyPayload := json.RawMessage("{\"reason\":\"duplicated_login\",\"keepToken\":\"legacy_only_tok\"}")
 	legacyEnv, _ := json.Marshal(events.Envelope{
 		Type:        events.TypeSessionKicked,
 		TimestampMs: time.Now().UnixMilli(),
@@ -195,13 +193,13 @@ func TestMultiPlatformCoexistenceAndTargetedSessionKick(t *testing.T) {
 
 type fakeWSSessionClient struct {
 	sessionrpc.SessionAuthServiceClient
-	valErr       error
-	calls        int
-	valOpIDs     []string
-	listResp     *sessionrpc.ListUserSessionsResp
-	listErr      error
-	listOpIDs    []string
-	requireOpID  bool
+	valErr      error
+	calls       int
+	valOpIDs    []string
+	listResp    *sessionrpc.ListUserSessionsResp
+	listErr     error
+	listOpIDs   []string
+	requireOpID bool
 }
 
 func (f *fakeWSSessionClient) ValidateAccessToken(ctx context.Context, _ *sessionrpc.ValidateAccessTokenReq, _ ...grpc.CallOption) (*sessionrpc.ValidateAccessTokenResp, error) {
@@ -308,12 +306,29 @@ func TestGatewayHeartbeatSessionValidationAndFallback(t *testing.T) {
 
 	// 3. Redis session expiration kicks even before status changes.
 	rdbExp := &stubWSRedis{mgetVals: []any{
-		`{"uid":"u1","status":"active","ep":1,"expMs":1}`,
+		`{"uid":"u1","did":"dev1","plat":"windows","pg":"desktop","status":"active","ep":1,"expMs":1}`,
 		`{"ep":1,"status":0}`,
 	}}
 	gwExp := &Gateway{rdb: rdbExp, sessionClient: sc, tokCfg: config.TokenConfig{}}
 	if got := gwExp.checkHeartbeatSession(context.Background(), conn); got != "session_expired" {
 		t.Fatalf("expected expired session heartbeat kick, got %q", got)
+	}
+
+	// 3b. Missing/zero expiry and retired legacy sessions kick on Redis fast path.
+	for _, entry := range []struct {
+		name string
+		json string
+		want string
+	}{
+		{"zero_exp", `{"uid":"u1","did":"dev1","plat":"windows","pg":"desktop","status":"active","ep":1,"expMs":0}`, "session_expired"},
+		{"legacy_flag", `{"uid":"u1","did":"dev1","plat":"windows","pg":"desktop","legacySingleToken":true,"status":"active","ep":1,"expMs":4102444800000}`, model.RevokeReasonTokenRevoked},
+		{"legacy_platform", `{"uid":"u1","did":"dev1","plat":"legacy","pg":"desktop","status":"active","ep":1,"expMs":4102444800000}`, model.RevokeReasonTokenRevoked},
+		{"empty_did", `{"uid":"u1","did":"","plat":"windows","pg":"desktop","status":"active","ep":1,"expMs":4102444800000}`, model.RevokeReasonTokenRevoked},
+	} {
+		gwCase := &Gateway{rdb: &stubWSRedis{mgetVals: []any{entry.json, `{"ep":1,"status":0}`}}, sessionClient: sc, tokCfg: config.TokenConfig{}}
+		if got := gwCase.checkHeartbeatSession(context.Background(), conn); got != entry.want {
+			t.Fatalf("%s: got %q want %q", entry.name, got, entry.want)
+		}
 	}
 
 	// 4. Legacy disabled account detected via Redis user epoch.
@@ -403,5 +418,41 @@ func TestGatewayBackgroundRPCCallsInjectOperationID(t *testing.T) {
 	defer cancel()
 	if opID, _ := bgCtx.Value(constant.OperationID).(string); !strings.HasPrefix(opID, "ws-hb-") {
 		t.Fatalf("expected backgroundRPCCtx to populate operationID, got %q", opID)
+	}
+}
+
+func TestSessionContractRejectedBeforeFanout(t *testing.T) {
+	c := &clientConn{id: "socket", sessionID: "s", sendCh: make(chan []byte, 8), closeCh: make(chan struct{})}
+	gw := &Gateway{conns: map[string]map[string]*clientConn{"u": {"socket": c}}}
+	for _, raw := range []string{
+		`{"type":"session.kicked","major":2,"minor":0,"capabilities":["allSessions"],"requiredCapabilities":["allSessions"],"payload":{"reason":"logout"}}`,
+		`{"type":"session.kicked","major":1,"minor":0,"capabilities":["future"],"requiredCapabilities":["future"],"payload":{"reason":"logout"}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout","targetSessionIDs":[]}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout","targetSessionIDs":null}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout","keepSessionID":""}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout","targetSessionIDs":["s"],"keepSessionID":"s"}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout","targetSessionIDs":["s"],"targetSessionIDs":[]}}`,
+		`{"type":"session.kicked","payload":{"reason":"logout","futureScope":"one"}}`,
+		`{"type":"session.devices_changed","major":2,"payload":{"activeSessions":[]}}`,
+		`{"type":"session.unknown","payload":{}}`,
+	} {
+		gw.deliverToUser("u", []byte(raw))
+		if len(c.sendCh) != 0 {
+			t.Fatal("invalid session event reached client")
+		}
+	}
+	select {
+	case <-c.closeCh:
+		t.Fatal("invalid event closed socket")
+	case <-time.After(200 * time.Millisecond):
+	}
+	gw.deliverToUser("u", []byte(`{"type":"session.kicked","major":1,"minor":9,"capabilities":["targetSessionIDs","future"],"requiredCapabilities":["targetSessionIDs"],"payload":{"reason":"logout","targetSessionIDs":["s"]}}`))
+	select {
+	case raw := <-c.sendCh:
+		if strings.Contains(string(raw), "targetSessionIDs") || !strings.Contains(string(raw), `"major":1`) {
+			t.Fatal("notice not sanitized/versioned")
+		}
+	default:
+		t.Fatal("compatible newer minor dropped")
 	}
 }
